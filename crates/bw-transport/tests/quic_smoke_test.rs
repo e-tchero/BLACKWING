@@ -65,5 +65,8 @@ async fn test_quic_raw_byte_exchange() {
         .expect("Should read world");
     assert_eq!(&buf, b"world");
 
+    // Close explicitly: the server awaits `closed()`, and keep-alives now keep
+    // an idle connection open instead of letting the idle timer end it.
+    conn.close(0u32.into(), b"done");
     server_task.await.expect("Server task should complete");
 }

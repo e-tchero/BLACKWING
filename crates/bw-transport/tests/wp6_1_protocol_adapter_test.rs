@@ -93,6 +93,9 @@ async fn test_wp6_1_protocol_adapter_exchange() {
     assert_eq!(resp_frame.payload, b"hello from server");
 
     adapter.close().await;
+    // Close the connection too: the server awaits `closed()`, and keep-alives
+    // now keep an idle connection open instead of letting the idle timer end it.
+    conn.close(0u32.into(), b"done");
 
     server_task.await.expect("Server task should complete");
 }

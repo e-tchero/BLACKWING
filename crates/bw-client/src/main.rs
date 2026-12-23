@@ -28,6 +28,7 @@ use bw_clipboard::{ClipboardImage, ClipboardManager};
 use bw_decoder::DecodedImage;
 use bw_decoder::DecoderPipeline;
 use bw_protocol::dispatcher::{DispatchError, MessageDispatcher};
+use bw_protocol::image_transfer::{AssembleOutcome, ImageAssembler};
 use bw_protocol::message::{ClipboardEvent, ClipboardFormat, MessageType, ProtocolMessage};
 use bw_protocol::routing::{MessageEnvelope, NodeId, Route, SessionId};
 use bw_protocol::session::SessionManager;
@@ -38,7 +39,8 @@ use pixels::{Pixels, PixelsBuilder, SurfaceTexture};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{
-    DeviceEvent, DeviceId as WinitDeviceId, ElementState, MouseButton, WindowEvent,
+    DeviceEvent, DeviceId as WinitDeviceId, ElementState, MouseButton, MouseScrollDelta,
+    WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
@@ -48,6 +50,11 @@ use winit::window::{Window, WindowAttributes, WindowId};
 const WINDOW_WIDTH: u32 = 1280;
 /// Initial window height in physical pixels.
 const WINDOW_HEIGHT: u32 = 720;
+
+/// One mouse-wheel notch in Win32 `WHEEL_DELTA` units.
+const WHEEL_DELTA_UNITS: f64 = 120.0;
+/// Trackpad pixel scrolling this many physical pixels advances one notch.
+const PIXELS_PER_WHEEL_NOTCH: f64 = 50.0;
 
 /// Simple positional/flag argument parser.
 struct Args {
@@ -84,7 +91,18 @@ fn parse_args() -> Args {
                     it.next().expect("--signing-key requires a path"),
                 ))
             }
-            "--dev-insecure" => dev_insecure = true,
+            "--dev-insecure" => {
+                // Security: this flag disables certificate verification, so it
+                // must not be reachable from a shipped (release) binary.
+                if cfg!(debug_assertions) {
+                    dev_insecure = true;
+                } else {
+                    eprintln!(
+                        "error: --dev-insecure is a development-only flag and is unavailable in release builds"
+                    );
+                    std::process::exit(2);
+                }
+            }
             "--help" | "-h" => {
                 eprintln!(
                     "usage: bw-client --server ADDR --id ID --password PASS [--relay ADDR] [--target-id ID] [--signing-key PATH] [--dev-insecure]"
@@ -130,8 +148,19 @@ struct App {
     mouse_abs_x: f64,
     /// Absolute cursor Y position in window pixels (starts at center).
     mouse_abs_y: f64,
+    /// Current window width in physical pixels. The remote desktop is scaled
+    /// to the window, so pointer positions are normalized against this rather
+    /// than the initial size the window was created with.
+    view_width: f64,
+    /// Current window height in physical pixels.
+    view_height: f64,
     /// Timestamp of last mouse movement flush to the server.
     mouse_last_flush: std::time::Instant,
+    /// Unconsumed trackpad pixel scroll (horizontal), carried until it spans a
+    /// whole notch.
+    wheel_pixel_acc_x: f64,
+    /// Unconsumed trackpad pixel scroll (vertical).
+    wheel_pixel_acc_y: f64,
     /// Dispatcher that routes inbound messages (clipboard, audio) to handlers.
     _dispatcher: Arc<MessageDispatcher>,
     /// Scaling algorithm for blitting decoded frames to the pixel buffer.
@@ -156,7 +185,11 @@ impl App {
             mouse_acc_y: 0.0,
             mouse_abs_x: WINDOW_WIDTH as f64 / 2.0,
             mouse_abs_y: WINDOW_HEIGHT as f64 / 2.0,
+            view_width: WINDOW_WIDTH as f64,
+            view_height: WINDOW_HEIGHT as f64,
             mouse_last_flush: std::time::Instant::now(),
+            wheel_pixel_acc_x: 0.0,
+            wheel_pixel_acc_y: 0.0,
             _dispatcher: dispatcher,
             scale_mode: ScaleMode::Bilinear,
         }
@@ -232,6 +265,14 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
+                if size.width > 0 && size.height > 0 {
+                    self.view_width = f64::from(size.width);
+                    self.view_height = f64::from(size.height);
+                    // Keep the tracked position inside the new window before
+                    // it is normalized for the next mouse report.
+                    self.mouse_abs_x = self.mouse_abs_x.clamp(0.0, self.view_width - 1.0);
+                    self.mouse_abs_y = self.mouse_abs_y.clamp(0.0, self.view_height - 1.0);
+                }
                 if let Some(pixels) = self.pixels.as_mut() {
                     let _ = pixels.resize_surface(size.width, size.height);
                 }
@@ -244,6 +285,32 @@ impl ApplicationHandler for App {
                 // up in the channel and cause latency spikes.
                 if let Some(window) = self.window {
                     window.request_redraw();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (notches_x, notches_y) = match delta {
+                    // A discrete wheel notch: winit reports it in lines, with
+                    // positive Y meaning scroll up — the same sign Win32 uses.
+                    MouseScrollDelta::LineDelta(x, y) => (f64::from(x), f64::from(y)),
+                    // Trackpad / precision scrolling arrives in pixels; convert
+                    // to notches only once enough distance has accumulated so
+                    // the wire is not flooded with sub-notch events.
+                    MouseScrollDelta::PixelDelta(pos) => {
+                        self.wheel_pixel_acc_x += pos.x;
+                        self.wheel_pixel_acc_y += pos.y;
+                        let notches_x = (self.wheel_pixel_acc_x / PIXELS_PER_WHEEL_NOTCH).trunc();
+                        let notches_y = (self.wheel_pixel_acc_y / PIXELS_PER_WHEEL_NOTCH).trunc();
+                        self.wheel_pixel_acc_x -= notches_x * PIXELS_PER_WHEEL_NOTCH;
+                        self.wheel_pixel_acc_y -= notches_y * PIXELS_PER_WHEEL_NOTCH;
+                        (notches_x, notches_y)
+                    }
+                };
+                let wheel_dx = clamp_wheel((notches_x * WHEEL_DELTA_UNITS).round());
+                let wheel_dy = clamp_wheel((notches_y * WHEEL_DELTA_UNITS).round());
+                if (wheel_dx != 0 || wheel_dy != 0)
+                    && let Ok(message) = ProtocolMessage::mouse_wheel(wheel_dx, wheel_dy)
+                {
+                    self.send_input(message);
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -294,9 +361,9 @@ impl ApplicationHandler for App {
             self.mouse_acc_y += delta.1;
             self.mouse_abs_x += delta.0;
             self.mouse_abs_y += delta.1;
-            // Clamp to window bounds.
-            self.mouse_abs_x = self.mouse_abs_x.clamp(0.0, WINDOW_WIDTH as f64 - 1.0);
-            self.mouse_abs_y = self.mouse_abs_y.clamp(0.0, WINDOW_HEIGHT as f64 - 1.0);
+            // Clamp to the window as it is now, not the size it started at.
+            self.mouse_abs_x = self.mouse_abs_x.clamp(0.0, self.view_width - 1.0);
+            self.mouse_abs_y = self.mouse_abs_y.clamp(0.0, self.view_height - 1.0);
             let now = std::time::Instant::now();
             let elapsed = now.duration_since(self.mouse_last_flush);
             let threshold_reached = self.mouse_acc_x.abs() >= 4.0 || self.mouse_acc_y.abs() >= 4.0;
@@ -309,8 +376,8 @@ impl ApplicationHandler for App {
                 if acc_dx != 0 || acc_dy != 0 {
                     // Send absolute normalized coordinates (0–65535) to bypass
                     // Windows pointer ballistics entirely.
-                    let norm_x = (self.mouse_abs_x / WINDOW_WIDTH as f64 * 65535.0) as i32;
-                    let norm_y = (self.mouse_abs_y / WINDOW_HEIGHT as f64 * 65535.0) as i32;
+                    let norm_x = (self.mouse_abs_x / self.view_width * 65535.0) as i32;
+                    let norm_y = (self.mouse_abs_y / self.view_height * 65535.0) as i32;
                     if let Ok(message) =
                         ProtocolMessage::mouse_event_abs(norm_x, norm_y, self.buttons_mask, true)
                     {
@@ -320,6 +387,15 @@ impl ApplicationHandler for App {
             }
         }
     }
+}
+
+/// Clamps a wheel delta expressed in `WHEEL_DELTA` units to the protocol's
+/// `i16` field width, dropping non-finite input.
+fn clamp_wheel(delta: f64) -> i16 {
+    if !delta.is_finite() {
+        return 0;
+    }
+    delta.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
 }
 
 /// Applies a decoded [`ClipboardEvent`] to the local OS clipboard.
@@ -346,21 +422,59 @@ fn apply_clipboard_event(
     Ok(())
 }
 
-/// Registers the clipboard handler on the client's dispatcher.
+/// Registers the clipboard handlers on the client's dispatcher.
+///
+/// `ClipboardData` messages carry text and small images directly.
+/// `ClipboardImageChunk` messages are fed to an [`ImageAssembler`] and applied
+/// once the transfer completes and verifies.
 fn register_clipboard_handler(
     dispatcher: &MessageDispatcher,
     clipboard: Arc<Mutex<ClipboardManager>>,
 ) {
+    let single_clipboard = Arc::clone(&clipboard);
     dispatcher.register_handler(
         MessageType::ClipboardData,
         Arc::new(move |envelope: MessageEnvelope| {
             let event = envelope.message.as_clipboard_event().ok_or_else(|| {
                 DispatchError::Handler("undecodable clipboard event payload".into())
             })?;
-            let mut manager = clipboard
+            let mut manager = single_clipboard
                 .lock()
                 .map_err(|e| DispatchError::Handler(format!("clipboard lock poisoned: {e}")))?;
             apply_clipboard_event(&mut manager, &event)
+        }),
+    );
+
+    let assembler = Arc::new(Mutex::new(ImageAssembler::new()));
+    dispatcher.register_handler(
+        MessageType::ClipboardImageChunk,
+        Arc::new(move |envelope: MessageEnvelope| {
+            let chunk = envelope.message.as_image_transfer_chunk().ok_or_else(|| {
+                DispatchError::Handler("undecodable clipboard image chunk".into())
+            })?;
+            let mut assembler = assembler
+                .lock()
+                .map_err(|e| DispatchError::Handler(format!("image assembler poisoned: {e}")))?;
+            let now = std::time::Instant::now();
+            for id in assembler.expire(now) {
+                eprintln!("clipboard: image transfer {id} timed out and was discarded");
+            }
+            match assembler.push(chunk, now) {
+                Ok(AssembleOutcome::Accepted) | Ok(AssembleOutcome::Duplicate) => Ok(()),
+                Ok(AssembleOutcome::Progress { percent }) => {
+                    eprintln!("clipboard: receiving image ({percent}%)");
+                    Ok(())
+                }
+                Ok(AssembleOutcome::Complete(event)) => {
+                    let mut manager = clipboard.lock().map_err(|e| {
+                        DispatchError::Handler(format!("clipboard lock poisoned: {e}"))
+                    })?;
+                    apply_clipboard_event(&mut manager, &event)
+                }
+                Err(e) => Err(DispatchError::Handler(format!(
+                    "clipboard image transfer failed: {e}"
+                ))),
+            }
         }),
     );
 }
@@ -801,19 +915,36 @@ fn spawn_session(
             let mut backoff = std::time::Duration::from_secs(1);
             let max_backoff = std::time::Duration::from_secs(30);
             loop {
+                let attempt_started = tokio::time::Instant::now();
                 match run_session(&args, &mut input_rx, &frame_tx, &dispatcher).await {
                     Ok(()) => break,
                     Err(e) => {
+                        if attempt_started.elapsed() >= std::time::Duration::from_secs(10) {
+                            backoff = std::time::Duration::from_secs(1);
+                        }
                         eprintln!("session error: {e} — retrying in {backoff:?}");
                         tokio::time::sleep(backoff).await;
                         backoff = std::cmp::min(backoff * 2, max_backoff);
                     }
                 }
-                // Reset backoff on successful session (even if it ended with an error
-                // that was handled, the next connection attempt starts fresh).
             }
         });
     });
+}
+
+/// Connects to the relay control plane and registers this device.
+///
+/// Kept as its own async function so the registration path can be driven from
+/// inside a running runtime (regression coverage for the nested-runtime panic).
+async fn register_with_relay(
+    relay_sock: std::net::SocketAddr,
+    signing_key: bw_crypto::SigningKey,
+) -> Result<bw_relay::relay_client::RelayControlClient, Box<dyn std::error::Error>> {
+    let relay_client =
+        bw_relay::relay_client::RelayControlClient::connect(relay_sock, signing_key).await?;
+    relay_client.register().await?;
+    eprintln!("registered with relay");
+    Ok(relay_client)
 }
 
 /// Runs one authenticated session: OPAQUE login, then forward input and decode
@@ -852,22 +983,22 @@ async fn run_session(
             .map_err(|e| format!("invalid target-id: {e}"))?;
         relay_target_id = Some(target_id);
 
-        // Register with the relay control plane.
-        let rt = tokio::runtime::Runtime::new()?;
-        let relay_client = rt.block_on(async {
-            bw_relay::relay_client::RelayControlClient::connect(relay_sock, signing_key).await
-        })?;
-        rt.block_on(relay_client.register())?;
-        eprintln!("registered with relay");
+        // F-03: this function already runs inside the Tokio runtime that
+        // spawn_session drives, so await directly. Creating a nested runtime
+        // and calling block_on here panicked with "Cannot start a runtime from
+        // within a runtime" as soon as relay mode started.
+        let relay_client = register_with_relay(relay_sock, signing_key).await?;
 
         // Send ConnectIntent targeting the server.
         let intent_id = bw_relay::relay_client::generate_intent_id();
-        rt.block_on(relay_client.connect_intent(target_id, intent_id, vec![]))?;
+        relay_client
+            .connect_intent(target_id, intent_id, vec![])
+            .await?;
         eprintln!("connect intent sent");
 
         // Wait briefly for the server to accept, then get the token.
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        let (token, _server_candidates) = rt.block_on(relay_client.get_candidates(intent_id))?;
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let (token, _server_candidates) = relay_client.get_candidates(intent_id).await?;
         eprintln!("relay authorization obtained via CandidateExchange");
 
         // H5 FIX: Use pinned client config with the target server's DeviceId.
@@ -928,14 +1059,29 @@ async fn run_session(
                     change.image_data.unwrap_or_default()
                 },
             };
-            if let Ok(message) = ProtocolMessage::clipboard_event(event) {
-                let _ = clipboard_tx.blocking_send(message);
+            // Large images are split into bounded chunk messages here; small
+            // images and text travel as a single ClipboardData message.
+            match bw_protocol::image_transfer::clipboard_messages(event) {
+                Ok(messages) => {
+                    for message in messages {
+                        let _ = clipboard_tx.blocking_send(message);
+                    }
+                }
+                // Not silent truncation: the change is dropped and reported.
+                Err(e) => eprintln!("clipboard: change not sent ({e})"),
             }
         })
     };
-    if let Err(e) = clipboard_poll_handle {
-        eprintln!("warning: clipboard poller failed to start: {e}");
-    }
+    // F-02: keep the handle for the whole session. The old `if let Err(..)`
+    // dropped the `Ok` handle immediately, which stopped the polling thread
+    // before it could report a single change.
+    let clipboard_poller = match clipboard_poll_handle {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            eprintln!("warning: clipboard poller failed to start: {e}");
+            None
+        }
+    };
 
     // Receiver task: decode video frames into the display channel and route
     // control messages (clipboard/audio) to the dispatcher.
@@ -943,12 +1089,11 @@ async fn run_session(
     let server_id = relay_target_id.unwrap_or_else(|| bw_crypto::DeviceId::from_digest([0x02; 32]));
     let frame_tx = frame_tx.clone();
     let dispatcher = Arc::clone(dispatcher);
-    let recv_task = tokio::spawn(async move {
+    let mut recv_task = tokio::spawn(async move {
         let mut decoder = match DecoderPipeline::new() {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("failed to initialize decoder: {e}");
-                return;
+                return Err(format!("failed to initialize decoder: {e}"));
             }
         };
         let mut frames_rendered: u64 = 0;
@@ -956,9 +1101,17 @@ async fn run_session(
         loop {
             let message = match receiver.recv_message().await {
                 Ok(m) => m,
+                // F-04: the fragments of an oversized message were drained, so
+                // the stream is still framed — drop it and keep the session.
+                Err(wire::WireError::OversizedMessage(size)) => {
+                    eprintln!(
+                        "dropping oversized inbound message ({size} bytes > {} byte limit) — session continues",
+                        wire::MAX_REASSEMBLED_SIZE
+                    );
+                    continue;
+                }
                 Err(e) => {
-                    eprintln!("recv: session ended ({e})");
-                    break;
+                    return Err(format!("remote receive stream closed: {e}"));
                 }
             };
             if let Some(payload) = message.as_video_data() {
@@ -973,7 +1126,7 @@ async fn run_session(
                     match decoder.decode(&frame) {
                         Ok(Some(image)) => {
                             if frame_tx.send(image).is_err() {
-                                break; // window closed
+                                return Ok(()); // window closed
                             }
                             frames_rendered += 1;
                             if frames_rendered == 1 || frames_rendered.is_multiple_of(600) {
@@ -992,25 +1145,45 @@ async fn run_session(
         }
     });
 
-    // Forward captured input and clipboard changes to the server.
+    // Forward captured input and clipboard changes while also observing the
+    // receive task. A remote disconnect must end this attempt so the outer
+    // session loop can reconnect instead of leaving a frozen window.
+    let mut session_error: Option<String> = None;
     loop {
         let message = tokio::select! {
+            result = &mut recv_task => {
+                session_error = match result {
+                    Ok(Err(reason)) => Some(reason),
+                    Ok(Ok(())) => None, // display window was closed
+                    Err(e) => Some(format!("receive task failed: {e}")),
+                };
+                break;
+            },
             msg = input_rx.recv() => match msg {
                 Some(m) => m,
-                None => break,
+                None => break, // application is shutting down
             },
             msg = clipboard_rx.recv() => match msg {
                 Some(m) => m,
-                None => continue, // poller dropped — keep input alive
+                None => continue, // poller stopped — keep input alive
             },
         };
         if sender.send_message(&message).await.is_err() {
+            session_error = Some("session transport send failed".into());
             break;
         }
     }
 
     recv_task.abort();
-    Ok(())
+
+    // F-02: stop and join the clipboard poller, off the async worker.
+    if let Some(poller) = clipboard_poller {
+        let _ = tokio::task::spawn_blocking(move || poller.shutdown()).await;
+    }
+    match session_error {
+        Some(reason) => Err(reason.into()),
+        None => Ok(()),
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -1052,6 +1225,16 @@ mod tests {
                 None
             }
         }
+    }
+
+    #[test]
+    fn test_clamp_wheel_bounds_and_non_finite_deltas() {
+        assert_eq!(clamp_wheel(120.0), 120);
+        assert_eq!(clamp_wheel(-240.0), -240);
+        assert_eq!(clamp_wheel(1.0e9), i16::MAX);
+        assert_eq!(clamp_wheel(-1.0e9), i16::MIN);
+        assert_eq!(clamp_wheel(f64::NAN), 0);
+        assert_eq!(clamp_wheel(f64::INFINITY), 0);
     }
 
     #[test]
@@ -1359,5 +1542,70 @@ mod tests {
         blit_rgb_to_frame(&mut frame, &img, 4, 4, ScaleMode::Bilinear);
         // Empty image → frame should be all black (cleared), not 0xAA.
         assert!(frame.iter().all(|&b| b == 0), "frame should be cleared");
+    }
+}
+
+#[cfg(test)]
+mod relay_startup_tests {
+    use super::*;
+    use bw_relay::protocol::RelayMessage;
+    use bw_relay::server::RelayServer;
+    use std::time::Duration;
+
+    /// Serves the relay control plane in-process: same magic prefix and CBOR
+    /// framing the real relay binary uses.
+    fn spawn_test_relay(sock: tokio::net::UdpSocket) -> tokio::task::JoinHandle<()> {
+        let server = RelayServer::with_clock(Arc::new(bw_relay::clock::SystemClock));
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, from)) = sock.recv_from(&mut buf).await else {
+                    return;
+                };
+                let Some(body) = buf[..n].strip_prefix(b"BWCTL\x01") else {
+                    continue;
+                };
+                let Ok(request) = ciborium::de::from_reader::<RelayMessage, _>(body) else {
+                    continue;
+                };
+                let response = match server.handle_message_from(request, Some(from)) {
+                    Ok(response) => response,
+                    Err(e) => RelayMessage::ErrorResponse {
+                        reason: e.to_string(),
+                    },
+                };
+                let mut packet = b"BWCTL\x01".to_vec();
+                if ciborium::ser::into_writer(&response, &mut packet).is_ok() {
+                    let _ = sock.send_to(&packet, from).await;
+                }
+            }
+        })
+    }
+
+    /// F-03: `run_session` already runs inside the Tokio runtime that
+    /// `spawn_session` drives, so relay registration must await directly.
+    /// Before the fix it created a second runtime and called `block_on`,
+    /// panicking with "Cannot start a runtime from within a runtime".
+    #[tokio::test]
+    async fn test_relay_registration_runs_inside_existing_runtime() {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind test relay socket");
+        let relay_addr = sock.local_addr().expect("test relay address");
+        let relay_task = spawn_test_relay(sock);
+
+        let signing_key = bw_crypto::SigningKey::generate_ed25519().expect("generate signing key");
+        let expected_device_id = signing_key.verify_key().device_id();
+
+        let client = tokio::time::timeout(
+            Duration::from_secs(10),
+            register_with_relay(relay_addr, signing_key),
+        )
+        .await
+        .expect("registration must not hang")
+        .expect("registration must succeed from inside a running runtime");
+
+        assert_eq!(client.device_id(), expected_device_id);
+        relay_task.abort();
     }
 }

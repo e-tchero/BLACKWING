@@ -137,6 +137,8 @@ fn test_input_message_constructors_and_accessors() {
             dy: -30,
             buttons_mask: 0b101,
             is_absolute: false,
+            wheel_dy: 0,
+            wheel_dx: 0,
         })
     );
     assert!(ms.as_keyboard_event().is_none());
@@ -167,6 +169,8 @@ fn test_input_message_wire_roundtrip() {
             dy: 10,
             buttons_mask: 0b010,
             is_absolute: false,
+            wheel_dy: 0,
+            wheel_dx: 0,
         })
     );
 }
@@ -183,6 +187,8 @@ fn test_absolute_mouse_event_roundtrip() {
             dy: 16384,
             buttons_mask: 0b001,
             is_absolute: true,
+            wheel_dy: 0,
+            wheel_dx: 0,
         })
     );
     // Wire round-trip preserves the absolute flag.
@@ -203,6 +209,8 @@ fn test_absolute_mouse_event_backwards_compat() {
         dy: 200,
         buttons_mask: 0,
         is_absolute: false,
+        wheel_dy: 0,
+        wheel_dx: 0,
     };
     let mut payload = Vec::new();
     ciborium::ser::into_writer(&event, &mut payload).unwrap();
@@ -220,6 +228,57 @@ fn test_absolute_mouse_event_backwards_compat() {
     assert!(!decoded_event.is_absolute);
     assert_eq!(decoded_event.dx, 100);
     assert_eq!(decoded_event.dy, 200);
+}
+
+#[test]
+fn test_mouse_event_without_wheel_fields_decodes_as_zero() {
+    // A peer that predates wheel support sends the same CBOR map without the
+    // wheel keys; `#[serde(default)]` must fill them with zero.
+    #[derive(serde::Serialize)]
+    struct LegacyMouseEvent {
+        dx: i32,
+        dy: i32,
+        buttons_mask: u8,
+        is_absolute: bool,
+    }
+    let legacy = LegacyMouseEvent {
+        dx: 7,
+        dy: -9,
+        buttons_mask: 0b001,
+        is_absolute: true,
+    };
+    let mut payload = Vec::new();
+    ciborium::ser::into_writer(&legacy, &mut payload).unwrap();
+    let msg = ProtocolMessage {
+        message_type: MessageType::InputMouse,
+        message_id: 0,
+        flags: 0,
+        payload,
+    };
+    assert!(msg.validate().is_ok());
+    let event = msg.as_mouse_event().unwrap();
+    assert_eq!(event.dx, 7);
+    assert_eq!(event.dy, -9);
+    assert_eq!(event.buttons_mask, 0b001);
+    assert!(event.is_absolute);
+    assert_eq!(event.wheel_dx, 0);
+    assert_eq!(event.wheel_dy, 0);
+}
+
+#[test]
+fn test_mouse_wheel_message_roundtrip() {
+    let msg = ProtocolMessage::mouse_wheel(120, -240).unwrap();
+    assert_eq!(msg.message_type, MessageType::InputMouse);
+    assert!(msg.validate().is_ok());
+    let encoded = msg.serialize().unwrap();
+    let decoded = ProtocolMessage::deserialize(&encoded).unwrap();
+    let event = decoded.as_mouse_event().unwrap();
+    assert_eq!(event.wheel_dx, 120);
+    assert_eq!(event.wheel_dy, -240);
+    // A wheel message never moves the cursor or changes button state.
+    assert_eq!(event.dx, 0);
+    assert_eq!(event.dy, 0);
+    assert_eq!(event.buttons_mask, 0);
 }
 
 #[test]

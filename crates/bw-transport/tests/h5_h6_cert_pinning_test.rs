@@ -44,6 +44,9 @@ async fn test_valid_production_identity_accepted() {
     let mut buf = vec![0u8; 4];
     recv.read_exact(&mut buf).await.expect("should read");
     assert_eq!(&buf, b"pong");
+    // Close explicitly: the server awaits `closed()`, and keep-alives now keep
+    // an idle connection open instead of letting the idle timer end it.
+    conn.close(0u32.into(), b"done");
     server_task.await.unwrap();
 }
 
@@ -93,6 +96,7 @@ async fn test_dev_mode_bypass_works() {
     let mut buf = vec![0u8; 2];
     recv.read_exact(&mut buf).await.expect("should read");
     assert_eq!(&buf, b"ok");
+    conn.close(0u32.into(), b"done");
     server_task.await.unwrap();
 }
 
@@ -167,6 +171,7 @@ async fn test_dev_client_connects_to_production_server() {
     let mut buf = vec![0u8; 2];
     recv.read_exact(&mut buf).await.expect("should read");
     assert_eq!(&buf, b"ok");
+    conn.close(0u32.into(), b"done");
     server_task.await.unwrap();
 }
 

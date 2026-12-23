@@ -145,6 +145,7 @@ pub fn generate_server_config(
 #[derive(Debug)]
 struct DeviceIdPinningVerifier {
     expected_id: bw_crypto::DeviceId,
+    supported_algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
 }
 
 impl rustls::client::danger::ServerCertVerifier for DeviceIdPinningVerifier {
@@ -177,38 +178,35 @@ impl rustls::client::danger::ServerCertVerifier for DeviceIdPinningVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        // Primary security comes from certificate pinning above.
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported_algorithms)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        // Primary security comes from certificate pinning above.
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported_algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::ED25519,
-            rustls::SignatureScheme::RSA_PKCS1_SHA256,
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-        ]
+        self.supported_algorithms.supported_schemes()
     }
 }
 
 /// Generates a production rustls ClientConfig with certificate pinning.
 /// Only accepts servers whose certificate's Ed25519 public key hashes to `server_id`.
 pub fn generate_pinned_client_config(server_id: bw_crypto::DeviceId) -> rustls::ClientConfig {
+    let supported_algorithms =
+        rustls::crypto::ring::default_provider().signature_verification_algorithms;
     let verifier = DeviceIdPinningVerifier {
         expected_id: server_id,
+        supported_algorithms,
     };
 
     let mut client_config = rustls::ClientConfig::builder()
@@ -323,4 +321,119 @@ fn extract_ed25519_spki_raw(cert_der: &[u8]) -> Result<[u8; 32], CertError> {
         }
     }
     Err(CertError::InvalidPublicKey)
+}
+
+#[cfg(test)]
+mod handshake_signature_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use std::sync::Arc;
+
+    /// Serves one fixed certificate chain, whatever key it was built with.
+    /// This lets a test present a certificate whose private key it does not
+    /// hold — the exact position of an attacker who copied a public cert.
+    #[derive(Debug)]
+    struct FixedCert(Arc<rustls::sign::CertifiedKey>);
+
+    impl rustls::server::ResolvesServerCert for FixedCert {
+        fn resolve(
+            &self,
+            _client_hello: rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(Arc::clone(&self.0))
+        }
+    }
+
+    /// Builds a QUIC endpoint that presents `certificate` but signs the
+    /// handshake with `signing_key` (which need not match the certificate).
+    fn endpoint_presenting(
+        certificate: &rcgen::Certificate,
+        signing_key: &rcgen::KeyPair,
+    ) -> quinn::Endpoint {
+        let provider = rustls::crypto::ring::default_provider();
+        let key = provider
+            .key_provider
+            .load_private_key(rustls::pki_types::PrivateKeyDer::Pkcs8(
+                signing_key.serialize_der().into(),
+            ))
+            .expect("signing key must load");
+        let certified = rustls::sign::CertifiedKey::new(vec![certificate.der().clone()], key);
+
+        let mut tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(FixedCert(Arc::new(certified))));
+        tls.alpn_protocols = vec![b"blackwing-v1".to_vec()];
+
+        let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
+            .expect("quic server config must build");
+        let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic));
+        config.transport_config(Arc::new(quinn::TransportConfig::default()));
+        quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).expect("endpoint must bind")
+    }
+
+    /// Attempts a pinned connection to `endpoint`, returning the handshake
+    /// outcome as a string error for easy assertions.
+    async fn connect(
+        pinned: bw_crypto::DeviceId,
+        endpoint: &quinn::Endpoint,
+    ) -> Result<(), String> {
+        let addr = endpoint.local_addr().expect("bound address");
+        // `Endpoint::accept` only yields an `Incoming`; it must be awaited to
+        // drive the handshake (and therefore the signature check) to
+        // completion.
+        let accepting = endpoint.clone();
+        let accept_task = tokio::spawn(async move {
+            if let Some(incoming) = accepting.accept().await {
+                let _ = incoming.await;
+            }
+        });
+
+        let client = crate::QuicClient::bind(None, pinned).expect("dev-independent client binds");
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), client.connect(addr))
+            .await
+            .map_err(|_| "handshake timed out".to_string())?;
+        accept_task.abort();
+        outcome.map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn identity() -> (rcgen::KeyPair, rcgen::Certificate) {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("ed25519 key");
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+        let cert = params.self_signed(&key).expect("self-signed cert");
+        (key, cert)
+    }
+
+    /// Control: the same construction with a matching key must connect. If
+    /// this fails, the negative test below would pass for the wrong reason.
+    #[tokio::test]
+    async fn matching_certificate_key_completes_handshake() {
+        let (key, cert) = identity();
+        let pinned = device_id_from_keypair(&key);
+        let endpoint = endpoint_presenting(&cert, &key);
+
+        let result = connect(pinned, &endpoint).await;
+        assert!(
+            result.is_ok(),
+            "a certificate signed by its own key must be accepted: {result:?}"
+        );
+    }
+
+    /// Regression for the stubbed `verify_tls*_signature`: pinning alone is
+    /// not authentication. An endpoint that holds the pinned *public*
+    /// certificate but signs with a different key must be rejected during the
+    /// handshake.
+    #[tokio::test]
+    async fn certificate_without_its_private_key_is_rejected() {
+        let (pinned_key, cert) = identity();
+        let pinned = device_id_from_keypair(&pinned_key);
+        let (attacker_key, _attacker_cert) = identity();
+        let endpoint = endpoint_presenting(&cert, &attacker_key);
+
+        let result = connect(pinned, &endpoint).await;
+        assert!(
+            result.is_err(),
+            "handshake must fail when the certificate's key did not sign it"
+        );
+    }
 }

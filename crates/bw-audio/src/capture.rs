@@ -13,6 +13,11 @@ use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 
 use crate::codec::{AudioCodecConfig, AudioEncoder};
 use crate::error::AudioError;
+use crate::resample::LinearResampler;
+
+/// Sample rate Opus streams always use. Device audio is resampled to this
+/// rate so a 44.1 kHz output device does not disable audio entirely.
+const OPUS_SAMPLE_RATE: u32 = 48_000;
 
 /// Internal state shared between the capture callback (audio thread) and the
 /// capture handle.
@@ -24,6 +29,9 @@ struct CaptureState {
     frame_len: usize,
     /// Opus packets are pushed here as frames complete.
     packets: mpsc::Sender<Vec<u8>>,
+    /// Converts the device's native rate to [`OPUS_SAMPLE_RATE`]; `None` when
+    /// the device already runs at 48 kHz.
+    resampler: Option<LinearResampler>,
 }
 
 /// Captures the host's output audio and emits Opus-encoded frames.
@@ -55,11 +63,26 @@ impl AudioCapture {
             .default_output_config()
             .map_err(|e| AudioError::StreamBuild(format!("no default output config: {e}")))?;
 
-        let channels = supported.channels().min(2) as u16;
-        let sample_rate = supported.sample_rate();
-        let config = AudioCodecConfig::new(sample_rate, channels)?;
+        let channels = supported.channels().min(2);
+        let device_rate = supported.sample_rate();
+        // Encode at 48 kHz regardless of the device rate; Opus does not accept
+        // 44.1 kHz and silently disabling audio is worse than resampling.
+        let config = AudioCodecConfig::new(OPUS_SAMPLE_RATE, channels)?;
         let encoder = AudioEncoder::new(config.clone())?;
         let frame_len = config.frame_size * config.channels as usize;
+        let resampler = if device_rate == OPUS_SAMPLE_RATE {
+            None
+        } else {
+            Some(
+                LinearResampler::new(device_rate, OPUS_SAMPLE_RATE, channels as usize).ok_or_else(
+                    || {
+                        AudioError::InvalidParameters(format!(
+                            "cannot resample {device_rate} Hz to {OPUS_SAMPLE_RATE} Hz"
+                        ))
+                    },
+                )?,
+            )
+        };
 
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(Mutex::new(CaptureState {
@@ -67,11 +90,12 @@ impl AudioCapture {
             pending: Vec::with_capacity(frame_len),
             frame_len,
             packets: tx,
+            resampler,
         }));
 
         let stream_config = cpal::StreamConfig {
             channels,
-            sample_rate,
+            sample_rate: device_rate,
             buffer_size: cpal::BufferSize::Default,
         };
 
@@ -116,8 +140,13 @@ where
             *stream_config,
             move |data: &[T], _: &cpal::InputCallbackInfo| {
                 let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-                for sample in data {
-                    s.pending.push(sample.to_sample());
+                let incoming: Vec<f32> = data.iter().map(|sample| sample.to_sample()).collect();
+                match s.resampler.as_mut() {
+                    Some(resampler) => {
+                        let converted = resampler.process(&incoming);
+                        s.pending.extend_from_slice(&converted);
+                    }
+                    None => s.pending.extend_from_slice(&incoming),
                 }
                 while s.pending.len() >= s.frame_len {
                     let frame_len = s.frame_len;

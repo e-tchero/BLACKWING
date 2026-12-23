@@ -95,9 +95,7 @@ impl ClipboardManager {
     ///
     /// Returns [`ClipboardError::Write`] when the text cannot be stored.
     pub fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
-        self.clipboard
-            .set_text(text)
-            .map_err(|e| ClipboardError::Write(e.to_string()))
+        retry_while_occupied(|| self.clipboard.set_text(text))
     }
 
     /// Returns the current clipboard image, if the clipboard holds one.
@@ -129,13 +127,66 @@ impl ClipboardManager {
     /// [`ClipboardError::InvalidImage`] when the image dimensions are
     /// inconsistent with its pixel data.
     pub fn set_image(&mut self, image: &ClipboardImage) -> Result<(), ClipboardError> {
-        let data = arboard::ImageData {
-            width: image.width,
-            height: image.height,
-            bytes: std::borrow::Cow::Borrowed(&image.bytes),
-        };
-        self.clipboard
-            .set_image(data)
-            .map_err(|e| ClipboardError::Write(e.to_string()))
+        retry_while_occupied(|| {
+            self.clipboard.set_image(arboard::ImageData {
+                width: image.width,
+                height: image.height,
+                bytes: std::borrow::Cow::Borrowed(&image.bytes),
+            })
+        })
+    }
+}
+
+/// Attempts made before a write to a busy clipboard is reported as failed.
+const WRITE_ATTEMPTS: u32 = 20;
+/// Pause between those attempts.
+const WRITE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Runs a clipboard write, retrying while another process holds the clipboard.
+///
+/// Only the "occupied" error is retried; every other failure returns at once.
+fn retry_while_occupied(
+    mut write: impl FnMut() -> Result<(), arboard::Error>,
+) -> Result<(), ClipboardError> {
+    let mut attempt = 1;
+    loop {
+        match write() {
+            Err(arboard::Error::ClipboardOccupied) if attempt < WRITE_ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(WRITE_RETRY_DELAY);
+            }
+            result => return result.map_err(|e| ClipboardError::Write(e.to_string())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_clipboard_is_retried_then_succeeds() {
+        let mut calls = 0;
+        let result = retry_while_occupied(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(arboard::Error::ClipboardOccupied)
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn permanently_busy_clipboard_gives_up() {
+        let mut calls = 0;
+        let result = retry_while_occupied(|| {
+            calls += 1;
+            Err(arboard::Error::ClipboardOccupied)
+        });
+        assert!(matches!(result, Err(ClipboardError::Write(_))));
+        assert_eq!(calls, WRITE_ATTEMPTS);
     }
 }

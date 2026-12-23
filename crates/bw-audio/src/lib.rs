@@ -16,6 +16,7 @@ pub mod capture;
 pub mod codec;
 pub mod error;
 pub mod playback;
+pub mod resample;
 
 pub use capture::AudioCapture;
 pub use codec::{AudioCodecConfig, AudioDecoder, AudioEncoder};

@@ -3,7 +3,9 @@
 use crate::backend::{EncoderBackend, EncoderConfig, EncoderError};
 use crate::{EncodedFrame, FrameType};
 use bw_capture::Frame;
-use openh264::encoder::Encoder;
+use openh264::encoder::{
+    BitRate, Encoder, EncoderConfig as OpenH264EncoderConfig, FrameRate, RateControlMode, UsageType,
+};
 use openh264::formats::YUVSource;
 
 /// An encoder backend that uses Cisco's OpenH264 library.
@@ -35,10 +37,14 @@ impl EncoderBackend for OpenH264Backend {
         height: u32,
         config: EncoderConfig,
     ) -> Result<(), EncoderError> {
-        let encoder = Encoder::new().map_err(|e| EncoderError::InitFailed(e.to_string()))?;
-
-        // OpenH264 crate exposes limited config options without the raw API,
-        // but it automatically configures basics. We could set bitrate via raw API if exposed.
+        let openh264_config = OpenH264EncoderConfig::new()
+            .bitrate(BitRate::from_bps(config.target_bitrate))
+            .max_frame_rate(FrameRate::from_hz(config.framerate as f32))
+            .rate_control_mode(RateControlMode::Bitrate)
+            .usage_type(UsageType::ScreenContentRealTime);
+        let encoder =
+            Encoder::with_api_config(openh264::OpenH264API::from_source(), openh264_config)
+                .map_err(|e| EncoderError::InitFailed(e.to_string()))?;
 
         self.encoder = Some(encoder);
         self.width = width;
@@ -52,16 +58,28 @@ impl EncoderBackend for OpenH264Backend {
     fn encode_frame(&mut self, frame: &Frame, sequence: u64) -> Result<EncodedFrame, EncoderError> {
         // A frame with no pixel data (e.g. an idle-screen timeout frame) has
         // nothing to encode; skip it rather than panicking on the conversion.
-        let expected = (frame.width as usize)
-            .checked_mul(frame.height as usize)
-            .and_then(|n| n.checked_mul(4));
-        match expected {
-            Some(n) if frame.buffer.len() >= n => {}
+        let row_bytes = (frame.width as usize).checked_mul(4);
+        let required_len = row_bytes.and_then(|row_bytes| {
+            (frame.stride as usize)
+                .checked_mul(frame.height.saturating_sub(1) as usize)
+                .and_then(|n| n.checked_add(row_bytes))
+        });
+        match (row_bytes, required_len) {
+            (Some(row_bytes), Some(required_len))
+                if frame.width > 0
+                    && frame.height > 0
+                    && frame.stride as usize >= row_bytes
+                    && frame.buffer.len() >= required_len => {}
             _ => {
                 return Err(EncoderError::EncodeFailed(
-                    "frame has no pixel data (empty capture frame)".into(),
+                    "frame buffer is smaller than its declared dimensions and stride".into(),
                 ));
             }
+        }
+        if !frame.width.is_multiple_of(2) || !frame.height.is_multiple_of(2) {
+            return Err(EncoderError::EncodeFailed(
+                "H.264 YUV420 requires even frame dimensions".into(),
+            ));
         }
 
         if self.encoder.is_none() || frame.width != self.width || frame.height != self.height {
@@ -84,7 +102,12 @@ impl EncoderBackend for OpenH264Backend {
         let encoder = self.encoder.as_mut().ok_or(EncoderError::Stopped)?;
 
         // Convert BGRA to YUV420p
-        let yuv = bgra_to_yuv420p(&frame.buffer, frame.width, frame.height);
+        let yuv = bgra_to_yuv420p(
+            &frame.buffer,
+            frame.width,
+            frame.height,
+            frame.stride as usize,
+        )?;
 
         // OpenH264 requires YUVSource implementation
         let yuv_source = BasicYuvSource {
@@ -166,26 +189,53 @@ impl EncoderBackend for OpenH264Backend {
 /// Replaces the previous float-per-pixel implementation with shift-based
 /// math.  For a 1920x1080 frame this is roughly 3x faster and eliminates
 /// all floating-point operations from the hot encode path.
-fn bgra_to_yuv420p(bgra: &[u8], width: u32, height: u32) -> Vec<u8> {
-    let y_size = (width * height) as usize;
+fn bgra_to_yuv420p(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+) -> Result<Vec<u8>, EncoderError> {
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w
+        .checked_mul(4)
+        .ok_or_else(|| EncoderError::EncodeFailed("frame row size overflow".into()))?;
+    let required_len = stride
+        .checked_mul(h.saturating_sub(1))
+        .and_then(|n| n.checked_add(row_bytes))
+        .ok_or_else(|| EncoderError::EncodeFailed("frame buffer size overflow".into()))?;
+
+    if width == 0 || height == 0 || stride < row_bytes || bgra.len() < required_len {
+        return Err(EncoderError::EncodeFailed(
+            "invalid BGRA frame dimensions, stride, or buffer length".into(),
+        ));
+    }
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(EncoderError::EncodeFailed(
+            "H.264 YUV420 requires even frame dimensions".into(),
+        ));
+    }
+
+    let y_size = w
+        .checked_mul(h)
+        .ok_or_else(|| EncoderError::EncodeFailed("YUV frame size overflow".into()))?;
     let uv_size = y_size / 4;
     let mut yuv = vec![0u8; y_size + uv_size * 2];
     let u_offset = y_size;
     let v_offset = y_size + uv_size;
-
-    let w = width as usize;
-    let h = height as usize;
 
     // Pre-compute row pointers for the UV plane.
     for row in (0..h).step_by(2) {
         let y_row0 = row * w;
         let y_row1 = (row + 1) * w;
         let uv_row = (row / 2) * (w / 2);
+        let src_row0 = row * stride;
+        let src_row1 = (row + 1) * stride;
 
         for col in (0..w).step_by(2) {
             // Average 2x2 block for chroma subsampling.
-            let i00 = (y_row0 + col) * 4;
-            let i10 = (y_row1 + col) * 4;
+            let i00 = src_row0 + col * 4;
+            let i10 = src_row1 + col * 4;
             let i01 = i00 + 4;
             let i11 = i10 + 4;
 
@@ -227,7 +277,7 @@ fn bgra_to_yuv420p(bgra: &[u8], width: u32, height: u32) -> Vec<u8> {
             yuv[v_offset + uv_idx] = v_val;
         }
     }
-    yuv
+    Ok(yuv)
 }
 
 struct BasicYuvSource<'a> {
@@ -253,5 +303,58 @@ impl<'a> YUVSource for BasicYuvSource<'a> {
     }
     fn v(&self) -> &[u8] {
         self.v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Justified override (workspace lint policy): unit tests panic on failure
+    // by design, matching the `tests/` crates, which carry the same allows.
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn padded_rows_match_tightly_packed_bgra() {
+        for (width, height) in [(1366u32, 768u32), (1440, 900)] {
+            let row_bytes = width as usize * 4;
+            let padded_stride = (row_bytes + 255) & !255;
+            let mut tight = vec![0u8; row_bytes * height as usize];
+            let mut padded = vec![0u8; padded_stride * height as usize];
+
+            for row in 0..height as usize {
+                for col in 0..width as usize {
+                    let pixel = [
+                        (col % 251) as u8,
+                        (row % 239) as u8,
+                        ((row + col) % 253) as u8,
+                        255,
+                    ];
+                    let tight_offset = row * row_bytes + col * 4;
+                    let padded_offset = row * padded_stride + col * 4;
+                    tight[tight_offset..tight_offset + 4].copy_from_slice(&pixel);
+                    padded[padded_offset..padded_offset + 4].copy_from_slice(&pixel);
+                }
+            }
+
+            let expected = bgra_to_yuv420p(&tight, width, height, row_bytes).unwrap();
+            let actual = bgra_to_yuv420p(&padded, width, height, padded_stride).unwrap();
+            assert_eq!(
+                actual, expected,
+                "stride conversion mismatch at {width}x{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn odd_dimensions_are_rejected_without_panicking() {
+        let result = bgra_to_yuv420p(&[0; 4 * 3 * 3], 3, 3, 12);
+        assert!(matches!(result, Err(EncoderError::EncodeFailed(_))));
+    }
+
+    #[test]
+    fn undersized_stride_is_rejected() {
+        let result = bgra_to_yuv420p(&[0; 16], 2, 2, 4);
+        assert!(matches!(result, Err(EncoderError::EncodeFailed(_))));
     }
 }

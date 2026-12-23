@@ -44,7 +44,14 @@ const FLAG_FRAGMENT_MORE: u16 = 0x0001;
 /// This bounds memory allocation during fragment reassembly. The largest
 /// legitimate BLACKWING message is a 4K H.264 IDR keyframe (under 1 MiB).
 /// 4 MiB provides generous headroom while preventing OOM from fragment floods.
-const MAX_REASSEMBLED_SIZE: usize = 4 * 1024 * 1024;
+///
+/// It also bounds clipboard payloads: a raw 1080p RGBA image (8,294,400
+/// bytes) exceeds this limit, so such an image is rejected with
+/// [`WireError::OversizedMessage`] and the session continues. Carrying
+/// images larger than this needs a protocol-level change (a chunked image
+/// transfer with its own framing and flow control), not a larger
+/// reassembly buffer.
+pub const MAX_REASSEMBLED_SIZE: usize = 4 * 1024 * 1024;
 
 /// Encodes fragment metadata into the header `flags` field:
 /// bit 0 = "more fragments follow", bits 1..=15 = fragment index.
@@ -168,6 +175,12 @@ impl MessageSession {
         let mut payload = Vec::with_capacity(MESSAGE_FRAGMENT_SIZE * 2);
         payload.extend_from_slice(&frame.payload);
         let mut expected = u32::from(index) + 1;
+        // F-04: an oversized message is drained, not truncated. Every
+        // remaining fragment is still consumed so the stream stays framed,
+        // but nothing beyond the limit is buffered, so memory stays bounded
+        // and the caller gets a recoverable error instead of a desynchronized
+        // (or terminated) session.
+        let mut oversized: Option<usize> = None;
         while more {
             let fragment = self.secure.recv_secure_frame().await?;
             let frag_index = fragment.header.flags >> 1;
@@ -178,10 +191,14 @@ impl MessageSession {
             // C2 FIX: enforce reassembly size limit.
             let new_len = payload.len() + fragment.payload.len();
             if new_len > MAX_REASSEMBLED_SIZE {
-                return Err(WireError::OversizedMessage(new_len));
+                oversized.get_or_insert(new_len);
+            } else if oversized.is_none() {
+                payload.extend_from_slice(&fragment.payload);
             }
-            payload.extend_from_slice(&fragment.payload);
             expected += 1;
+        }
+        if let Some(size) = oversized {
+            return Err(WireError::OversizedMessage(size));
         }
         Ok(payload)
     }
@@ -279,6 +296,12 @@ impl MessageReceiver {
         let mut payload = Vec::with_capacity(MESSAGE_FRAGMENT_SIZE * 2);
         payload.extend_from_slice(&frame.payload);
         let mut expected = u32::from(index) + 1;
+        // F-04: an oversized message is drained, not truncated. Every
+        // remaining fragment is still consumed so the stream stays framed,
+        // but nothing beyond the limit is buffered, so memory stays bounded
+        // and the caller gets a recoverable error instead of a desynchronized
+        // (or terminated) session.
+        let mut oversized: Option<usize> = None;
         while more {
             let fragment = self.secure.recv_secure_frame().await?;
             let frag_index = fragment.header.flags >> 1;
@@ -289,10 +312,14 @@ impl MessageReceiver {
             // C2 FIX: enforce reassembly size limit.
             let new_len = payload.len() + fragment.payload.len();
             if new_len > MAX_REASSEMBLED_SIZE {
-                return Err(WireError::OversizedMessage(new_len));
+                oversized.get_or_insert(new_len);
+            } else if oversized.is_none() {
+                payload.extend_from_slice(&fragment.payload);
             }
-            payload.extend_from_slice(&fragment.payload);
             expected += 1;
+        }
+        if let Some(size) = oversized {
+            return Err(WireError::OversizedMessage(size));
         }
         Ok(payload)
     }

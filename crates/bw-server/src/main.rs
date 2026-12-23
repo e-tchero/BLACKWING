@@ -427,39 +427,45 @@ fn spawn_session_task(
 
     eprintln!("connection accepted from {remote_ip}");
     let task = tokio::spawn(async move {
-        // H3: wrap the entire handshake + session in a timeout.
-        let result = tokio::time::timeout(
+        // F-01: the handshake timeout covers authentication only. An
+        // established session is not time-boxed — the receiver loop below
+        // runs until the peer disconnects or the stream fails.
+        let authenticated = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
-            handle_session(
-                conn,
-                &store,
-                &dispatcher,
-                &session_manager,
-                server_device_id,
-            ),
+            authenticate_session(conn, &store, &session_manager),
         )
         .await;
 
-        // H3: release the permit when done (drop on scope exit).
+        // F-05: release the admission permit as soon as authentication
+        // finishes, successfully or not. Only the OPAQUE exchange is
+        // expensive enough to bound; a live session must not hold a slot.
         drop(permit);
 
-        match result {
-            Ok(Ok(())) => {}
+        match authenticated {
+            Ok(Ok((session, identifier))) => {
+                if let Err(e) =
+                    serve_session(session, identifier, &dispatcher, server_device_id).await
+                {
+                    eprintln!("session error: {e}");
+                }
+            }
             Ok(Err(e)) => eprintln!("session error: {e}"),
-            Err(_) => eprintln!("handshake/session timed out for {remote_ip}"),
+            Err(_) => eprintln!("handshake timed out for {remote_ip}"),
         }
     });
     Some(task)
 }
-/// Handles one authenticated client session: OPAQUE login, then streams
-/// inbound control messages to the dispatcher and outbound video/audio.
-async fn handle_session(
+
+/// Performs the OPAQUE login on the connection's first bidi stream.
+///
+/// This is the only part of a session bounded by [`HANDSHAKE_TIMEOUT`]; on
+/// success it returns the established session and the authenticated
+/// identifier.
+async fn authenticate_session(
     conn: quinn::Connection,
     store: &EnrollmentStore,
-    dispatcher: &Arc<MessageDispatcher>,
     session_manager: &Arc<SessionManager>,
-    server_device_id: bw_crypto::DeviceId,
-) -> Result<(), wire::WireError> {
+) -> Result<(wire::MessageSession, String), wire::WireError> {
     // The client opens the first bidi stream and initiates the OPAQUE login.
     let (send, recv) = conn
         .accept_bi()
@@ -470,7 +476,17 @@ async fn handle_session(
         wire::server_establish(adapter, Arc::clone(session_manager), store).await?;
     let identifier = String::from_utf8_lossy(&identifier).to_string();
     eprintln!("authenticated client '{identifier}'");
+    Ok((session, identifier))
+}
 
+/// Serves one authenticated client session: streams inbound control messages
+/// to the dispatcher and outbound video/audio until the session ends.
+async fn serve_session(
+    session: wire::MessageSession,
+    identifier: String,
+    dispatcher: &Arc<MessageDispatcher>,
+    server_device_id: bw_crypto::DeviceId,
+) -> Result<(), wire::WireError> {
     let (mut sender, mut receiver) = session.into_split();
 
     // Outbound channel: video frames and audio packets queue here and are
@@ -478,7 +494,7 @@ async fn handle_session(
     let (out_tx, mut out_rx) = mpsc::channel::<ProtocolMessage>(FRAME_CAPACITY);
 
     // Sender task: drain the outbound queue onto the encrypted session.
-    let _sender_task = tokio::spawn(async move {
+    let sender_task = tokio::spawn(async move {
         while let Some(message) = out_rx.recv().await {
             if sender.send_message(&message).await.is_err() {
                 break;
@@ -487,13 +503,15 @@ async fn handle_session(
     });
 
     // Video pipeline: capture the primary display and encode to H.264.
-    spawn_video_pipeline(out_tx.clone());
+    let video_pipeline = spawn_video_pipeline(out_tx.clone());
 
     // Audio pipeline: capture host output and queue AudioData messages.
     spawn_audio_pipeline(out_tx.clone());
 
     // Clipboard pipeline: poll local clipboard and send changes to the client.
-    bw_server::spawn_clipboard_poller(out_tx);
+    // F-02: the handle is retained for the session's whole lifetime — dropping
+    // it stops the polling thread.
+    let clipboard_poller = bw_server::spawn_clipboard_poller(out_tx);
 
     // Generate a unique session ID for this connection so that per-session
     // state (e.g. button tracking) does not leak across sessions.
@@ -503,8 +521,20 @@ async fn handle_session(
     let session_id = SessionId(session_bytes);
 
     // Receiver loop: dispatch inbound control messages (input, clipboard).
-    loop {
-        let message = receiver.recv_message().await?;
+    let outcome = loop {
+        let message = match receiver.recv_message().await {
+            Ok(message) => message,
+            // F-04: the fragments of an oversized message are drained, so the
+            // stream is still framed; drop the payload and keep serving.
+            Err(wire::WireError::OversizedMessage(size)) => {
+                eprintln!(
+                    "dropping oversized inbound message ({size} bytes > {} byte limit) — session continues",
+                    wire::MAX_REASSEMBLED_SIZE
+                );
+                continue;
+            }
+            Err(e) => break Err(e),
+        };
         eprintln!("received message type {:?}", message.message_type);
         // M8 FIX: use actual authenticated device ID instead of hardcoded fakes.
         // The client's device_id was authenticated via OPAQUE login above.
@@ -523,19 +553,62 @@ async fn handle_session(
         if let Err(e) = dispatcher.dispatch(envelope) {
             eprintln!("dispatch error: {e}");
         }
+    };
+
+    // Session teardown. Ordering matters: aborting the sender first drops the
+    // outbound receiver, so any thread blocked in `blocking_send` fails fast
+    // instead of waiting for a dead connection.
+    sender_task.abort();
+
+    // F-02: stop and join this session's clipboard poller, off the async worker.
+    if let Some(poller) = clipboard_poller {
+        let _ = tokio::task::spawn_blocking(move || poller.shutdown()).await;
     }
 
-    // Note: the sender task and pipelines are intentionally left running for
-    // the process lifetime; the session closes when the client disconnects.
+    // Release the display: DXGI allows one duplication per output, so a leaked
+    // capture thread would stop the next session (or a reconnect) from
+    // streaming video at all.
+    if let Some(pipeline) = video_pipeline {
+        let _ = tokio::task::spawn_blocking(move || pipeline.shutdown()).await;
+    }
+
+    outcome
+}
+
+/// Handles for every thread/task owned by one session's video pipeline.
+struct VideoPipelineHandle {
+    capture: CaptureThread,
+    compositor: std::thread::JoinHandle<()>,
+    encoder: EncoderPipeline,
+    forwarder: tokio::task::JoinHandle<()>,
+}
+
+impl VideoPipelineHandle {
+    /// Stops capture, then joins the compositor and encoder threads it feeds.
+    ///
+    /// Runs blocking joins, so callers should invoke this from
+    /// [`tokio::task::spawn_blocking`].
+    fn shutdown(mut self) {
+        // Stopping capture closes the frame channel, which lets the
+        // compositor drain and exit; dropping it in turn closes the encoder's
+        // input and lets the encoder thread exit.
+        self.capture.stop();
+        let _ = self.compositor.join();
+        self.forwarder.abort();
+        drop(self.encoder);
+    }
 }
 
 /// Spawns the DXGI capture → OpenH264 encode → VideoData pipeline.
-fn spawn_video_pipeline(out_tx: mpsc::Sender<ProtocolMessage>) {
+///
+/// Returns `None` when capture cannot start (non-Windows, no display, or the
+/// output is already being duplicated by another session).
+fn spawn_video_pipeline(out_tx: mpsc::Sender<ProtocolMessage>) -> Option<VideoPipelineHandle> {
     let (capture, display) = match start_capture() {
         Some(v) => v,
         None => {
             eprintln!("warning: screen capture unavailable — video streaming disabled");
-            return;
+            return None;
         }
     };
 
@@ -547,7 +620,7 @@ fn spawn_video_pipeline(out_tx: mpsc::Sender<ProtocolMessage>) {
                 eprintln!(
                     "warning: failed to start capture thread — video streaming disabled: {e}"
                 );
-                return;
+                return None;
             }
         };
 
@@ -555,7 +628,7 @@ fn spawn_video_pipeline(out_tx: mpsc::Sender<ProtocolMessage>) {
     // and forwards to the encoder. This runs on a dedicated OS thread to
     // avoid blocking the async runtime or the capture thread.
     let (compositor_tx, compositor_rx) = mpsc::channel::<bw_capture::Frame>(FRAME_CAPACITY);
-    let _compositor_handle = std::thread::Builder::new()
+    let compositor_handle = std::thread::Builder::new()
         .name("bw-cursor-compositor".into())
         .spawn(move || {
             while let Some(mut frame) = frame_rx.blocking_recv() {
@@ -587,7 +660,7 @@ fn spawn_video_pipeline(out_tx: mpsc::Sender<ProtocolMessage>) {
     let encoder =
         EncoderPipeline::spawn(Box::new(OpenH264Backend::new()), compositor_rx, encoded_tx);
 
-    tokio::spawn(async move {
+    let forwarder = tokio::spawn(async move {
         let mut frames_sent: u64 = 0;
         while let Some(frame) = encoded_rx.recv().await {
             let payload = VideoPayload {
@@ -612,10 +685,14 @@ fn spawn_video_pipeline(out_tx: mpsc::Sender<ProtocolMessage>) {
                 Err(e) => eprintln!("video message serialization failed: {e}"),
             }
         }
-        drop(capture_thread);
-        drop(_compositor_handle);
-        drop(encoder);
     });
+
+    Some(VideoPipelineHandle {
+        capture: capture_thread,
+        compositor: compositor_handle,
+        encoder,
+        forwarder,
+    })
 }
 
 /// Starts the primary-display capture backend.
@@ -666,4 +743,204 @@ fn spawn_audio_pipeline(out_tx: mpsc::Sender<ProtocolMessage>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod session_lifetime_tests {
+    use super::*;
+    use bw_protocol::dispatcher::DispatchError;
+    use bw_protocol::message::MessageType;
+    use bw_transport::QuicClient;
+    use std::net::SocketAddr;
+
+    const TEST_ID: &str = "lifetime-device";
+    const TEST_PASSWORD: &[u8] = b"correct horse battery staple";
+
+    /// A dev-mode server wired exactly like `main`: same permit pool, rate
+    /// limiter and session spawner.
+    struct TestServer {
+        addr: SocketAddr,
+        received: Arc<Mutex<Vec<Vec<u8>>>>,
+        accept_task: tokio::task::JoinHandle<()>,
+    }
+
+    impl TestServer {
+        async fn start() -> Self {
+            let mut store = EnrollmentStore::new();
+            store
+                .register(TEST_ID.as_bytes(), TEST_PASSWORD)
+                .expect("enroll test device");
+            let store = Arc::new(store);
+
+            let quic_server =
+                QuicServer::bind_dev("127.0.0.1:0".parse().expect("valid listen addr"), None)
+                    .expect("bind dev server");
+            let addr = quic_server.endpoint.local_addr().expect("bound address");
+
+            let dispatcher = Arc::new(MessageDispatcher::new());
+            let received = Arc::new(Mutex::new(Vec::new()));
+            dispatcher.register_handler(
+                MessageType::Data,
+                Arc::new({
+                    let received = Arc::clone(&received);
+                    move |envelope: MessageEnvelope| -> Result<(), DispatchError> {
+                        received
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(envelope.message.payload);
+                        Ok(())
+                    }
+                }),
+            );
+
+            let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+            let limiter = Arc::new(PerIpRateLimiter::new());
+            let session_manager = Arc::new(SessionManager::new());
+            let server_device_id = bw_crypto::DeviceId::from_digest([0x22; 32]);
+
+            let accept_task = tokio::spawn(async move {
+                let mut sessions: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+                while let Some(conn) = quic_server.accept().await {
+                    if let Some(task) = spawn_session_task(
+                        conn,
+                        Arc::clone(&semaphore),
+                        Arc::clone(&limiter),
+                        Arc::clone(&store),
+                        Arc::clone(&dispatcher),
+                        Arc::clone(&session_manager),
+                        server_device_id,
+                    ) {
+                        sessions.push(task);
+                    }
+                }
+            });
+
+            Self {
+                addr,
+                received,
+                accept_task,
+            }
+        }
+
+        /// Waits until the dispatcher has seen a message with this payload.
+        async fn wait_for(&self, marker: &[u8], within: Duration) -> bool {
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                if self
+                    .received
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|payload| payload == marker)
+                {
+                    return true;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
+        fn shutdown(self) {
+            self.accept_task.abort();
+        }
+    }
+
+    fn probe_message(marker: &[u8]) -> ProtocolMessage {
+        ProtocolMessage {
+            message_type: MessageType::Data,
+            message_id: 0,
+            flags: 0,
+            payload: marker.to_vec(),
+        }
+    }
+
+    async fn connect(addr: SocketAddr) -> (quinn::Connection, wire::MessageSession) {
+        let client = QuicClient::bind_dev(None).expect("bind dev client");
+        let conn = tokio::time::timeout(Duration::from_secs(10), client.connect(addr))
+            .await
+            .expect("connect within timeout")
+            .expect("connect succeeds");
+        let (send, recv) = conn.open_bi().await.expect("open bidi stream");
+        let adapter = QuicProtocolAdapter::new(send, recv);
+        let session = wire::client_establish(
+            adapter,
+            Arc::new(SessionManager::new()),
+            TEST_ID.as_bytes(),
+            TEST_PASSWORD,
+        )
+        .await
+        .expect("client handshake succeeds");
+        (conn, session)
+    }
+
+    /// F-01: the 15 s handshake timeout must cover authentication only. An
+    /// authenticated session keeps serving for well over that timeout, in both
+    /// directions, until the client goes away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_authenticated_session_outlives_handshake_timeout() {
+        let server = TestServer::start().await;
+        let (_conn, mut session) = connect(server.addr).await;
+        let started = Instant::now();
+
+        let mut probes = 0u32;
+        while started.elapsed() < Duration::from_secs(45) {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+
+            let marker = format!("lifetime-probe-{probes}").into_bytes();
+            session
+                .send_message(&probe_message(&marker))
+                .await
+                .unwrap_or_else(|e| panic!("session died after {:?}: {e}", started.elapsed()));
+            assert!(
+                server.wait_for(&marker, Duration::from_secs(5)).await,
+                "server stopped dispatching after {:?}: session ended early",
+                started.elapsed()
+            );
+            probes += 1;
+        }
+
+        assert!(
+            probes >= 9,
+            "expected at least 9 probes over 45 s, sent {probes}"
+        );
+        session.close().await;
+        server.shutdown();
+    }
+
+    /// F-05: authentication must not hold a handshake slot for the session's
+    /// lifetime, so five simultaneously served sessions must all be accepted
+    /// even though only [`MAX_CONCURRENT_HANDSHAKES`] handshakes may run at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_five_concurrent_sessions_stay_active() {
+        let server = TestServer::start().await;
+
+        // Established one after another and kept open: before the fix the
+        // first four permanently occupied the permits and the fifth was
+        // rejected with "too many concurrent handshakes".
+        let mut sessions = Vec::new();
+        for index in 0..5u32 {
+            let (conn, session) = connect(server.addr).await;
+            eprintln!("session {index} authenticated");
+            sessions.push((conn, session));
+        }
+
+        for (index, (_conn, session)) in sessions.iter_mut().enumerate() {
+            let marker = format!("concurrent-probe-{index}").into_bytes();
+            session
+                .send_message(&probe_message(&marker))
+                .await
+                .unwrap_or_else(|e| panic!("session {index} died: {e}"));
+            assert!(
+                server.wait_for(&marker, Duration::from_secs(5)).await,
+                "session {index} is connected but no longer served"
+            );
+        }
+
+        for (_conn, mut session) in sessions {
+            session.close().await;
+        }
+        server.shutdown();
+    }
 }

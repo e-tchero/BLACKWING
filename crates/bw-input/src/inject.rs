@@ -63,6 +63,14 @@ impl InputInjector {
             .send(&InjectedInput::MouseClick { button, down })
     }
 
+    /// Rotates the mouse wheel by `delta` `WHEEL_DELTA` units (120 = one
+    /// notch): `horizontal = false` scrolls vertically (positive = up),
+    /// `horizontal = true` scrolls horizontally (positive = right).
+    pub fn inject_mouse_wheel(&self, horizontal: bool, delta: i32) -> Result<(), InputError> {
+        self.backend
+            .send(&InjectedInput::MouseWheel { horizontal, delta })
+    }
+
     /// Presses (`down = true`) or releases (`down = false`) a virtual key.
     pub fn inject_keyboard(&self, keycode: u16, down: bool) -> Result<(), InputError> {
         self.backend
@@ -84,6 +92,12 @@ pub fn inject_mouse_move(dx: i32, dy: i32) -> Result<(), InputError> {
 /// Presses (`down = true`) or releases (`down = false`) a mouse button.
 pub fn inject_mouse_click(button: MouseButton, down: bool) -> Result<(), InputError> {
     InputInjector::new().inject_mouse_click(button, down)
+}
+
+/// Rotates the mouse wheel by `delta` `WHEEL_DELTA` units using the default
+/// platform backend.
+pub fn inject_mouse_wheel(horizontal: bool, delta: i32) -> Result<(), InputError> {
+    InputInjector::new().inject_mouse_wheel(horizontal, delta)
 }
 
 /// Presses (`down = true`) or releases (`down = false`) a virtual key.
@@ -149,9 +163,10 @@ fn platform_backend() -> impl InputBackend {
 pub mod win32 {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-        KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-        MOUSEEVENTF_RIGHTUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+        KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+        MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
     };
 
     use crate::error::InputError;
@@ -176,6 +191,9 @@ pub mod win32 {
                 vec![mouse_move_absolute_input(*norm_x, *norm_y)]
             }
             InjectedInput::MouseClick { button, down } => vec![mouse_click_input(*button, *down)],
+            InjectedInput::MouseWheel { horizontal, delta } => {
+                vec![mouse_wheel_input(*horizontal, *delta)]
+            }
             InjectedInput::Keyboard { keycode, down } => vec![keyboard_input(*keycode, *down)],
         }
     }
@@ -235,6 +253,32 @@ pub mod win32 {
                     dx: 0,
                     dy: 0,
                     mouseData: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    /// Builds a mouse-wheel [`INPUT`] event.
+    ///
+    /// Win32 carries the rotation amount in `MOUSEINPUT::mouseData` as a
+    /// signed value in `WHEEL_DELTA` units (120 per notch); a negative delta
+    /// is re-interpreted as its two's-complement `u32`.
+    fn mouse_wheel_input(horizontal: bool, delta: i32) -> INPUT {
+        let flags: MOUSE_EVENT_FLAGS = if horizontal {
+            MOUSEEVENTF_HWHEEL
+        } else {
+            MOUSEEVENTF_WHEEL
+        };
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: delta as u32,
                     dwFlags: flags,
                     time: 0,
                     dwExtraInfo: 0,
@@ -337,6 +381,29 @@ pub mod win32 {
         }
 
         #[test]
+        fn mouse_wheel_builds_vertical_and_horizontal_rotation() {
+            let up = mouse_wheel_input(false, 120);
+            // SAFETY: the union field is set by the builder under test.
+            let up_mi = unsafe { up.Anonymous.mi };
+            assert_eq!(up_mi.dwFlags, MOUSEEVENTF_WHEEL);
+            assert_eq!(up_mi.mouseData, 120);
+            assert_eq!(up_mi.dx, 0);
+            assert_eq!(up_mi.dy, 0);
+
+            let down = mouse_wheel_input(false, -240);
+            // SAFETY: the union field is set by the builder under test.
+            let down_mi = unsafe { down.Anonymous.mi };
+            assert_eq!(down_mi.dwFlags, MOUSEEVENTF_WHEEL);
+            assert_eq!(down_mi.mouseData, (-240i32) as u32);
+
+            let right = mouse_wheel_input(true, 120);
+            // SAFETY: the union field is set by the builder under test.
+            let right_mi = unsafe { right.Anonymous.mi };
+            assert_eq!(right_mi.dwFlags, MOUSEEVENTF_HWHEEL);
+            assert_eq!(right_mi.mouseData, 120);
+        }
+
+        #[test]
         fn keyboard_builds_press_and_release() {
             let keycode = 0x41u16; // VK_A
             let press = keyboard_input(keycode, true);
@@ -379,6 +446,14 @@ pub mod win32 {
                 build_inputs(&InjectedInput::Keyboard {
                     keycode: 1,
                     down: true
+                })
+                .len(),
+                1
+            );
+            assert_eq!(
+                build_inputs(&InjectedInput::MouseWheel {
+                    horizontal: false,
+                    delta: 120
                 })
                 .len(),
                 1

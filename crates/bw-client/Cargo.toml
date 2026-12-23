@@ -25,5 +25,10 @@ pixels = "0.16"
 tokio = { workspace = true }
 winit = "0.30"
 
+[dev-dependencies]
+# The relay-registration regression test speaks the control-plane wire format
+# (magic prefix + CBOR) in-process, so it can run without a relay binary.
+ciborium = "0.2"
+
 [lints]
 workspace = true

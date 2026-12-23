@@ -42,6 +42,15 @@ pub enum InjectedInput {
         /// `true` presses the button, `false` releases it.
         down: bool,
     },
+    /// Mouse wheel rotation in `WHEEL_DELTA` units (120 = one notch).
+    MouseWheel {
+        /// `true` rotates the horizontal wheel (`MOUSEEVENTF_HWHEEL`),
+        /// `false` the vertical wheel (`MOUSEEVENTF_WHEEL`).
+        horizontal: bool,
+        /// Delta in `WHEEL_DELTA` units. Positive scrolls up (vertical) or
+        /// right (horizontal); negative scrolls down or left.
+        delta: i32,
+    },
     /// Virtual-key press (`down = true`) or release (`down = false`).
     ///
     /// `keycode` is a Win32 virtual-key code (e.g. `0x41` = `VK_A`).

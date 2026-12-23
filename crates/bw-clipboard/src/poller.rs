@@ -152,16 +152,34 @@ impl ClipboardPoller {
             .map_err(|e| format!("failed to spawn clipboard poller thread: {}", e))?;
 
         Ok(ClipboardPollHandle {
-            _handle: handle,
+            handle: Some(handle),
             running,
         })
     }
 }
 
-/// Handle to a running clipboard poller.  Dropping this stops the thread.
+/// Handle to a running clipboard poller.  Dropping this signals the thread to
+/// stop, but detaches it; call [`ClipboardPollHandle::shutdown`] to stop *and*
+/// join.
 pub struct ClipboardPollHandle {
-    _handle: std::thread::JoinHandle<()>,
+    handle: Option<std::thread::JoinHandle<()>>,
     running: Arc<Mutex<bool>>,
+}
+
+impl ClipboardPollHandle {
+    /// Signals the polling thread to stop and waits for it to finish.
+    ///
+    /// Used by session teardown so a finished session leaves no polling
+    /// thread behind. The thread checks the stop flag at least once per poll
+    /// interval, so this waits at most one interval.
+    pub fn shutdown(mut self) {
+        if let Ok(mut flag) = self.running.lock() {
+            *flag = false;
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Drop for ClipboardPollHandle {

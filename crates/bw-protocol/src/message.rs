@@ -35,6 +35,12 @@ pub enum MessageType {
     IceCandidate = 12,
     /// Encoded video frame (H.264) from the agent to the client.
     VideoData = 13,
+    /// One chunk of a chunked clipboard image transfer.
+    ///
+    /// Large images do not fit a single 4 MiB message; they travel as a
+    /// sequence of these, reassembled by
+    /// [`ImageAssembler`](crate::image_transfer::ImageAssembler).
+    ClipboardImageChunk = 14,
 }
 
 /// A remote keyboard event (key press or release).
@@ -75,6 +81,19 @@ pub struct MouseEvent {
     /// they are relative pixel deltas.
     #[serde(default)]
     pub is_absolute: bool,
+    /// Vertical wheel delta in `WHEEL_DELTA` units (120 = one notch).
+    ///
+    /// Positive scrolls up / away from the user, matching
+    /// `MOUSEEVENTF_WHEEL` mouse-data semantics. Defaults to `0` (no wheel
+    /// input) so peers that predate wheel support keep decoding.
+    #[serde(default)]
+    pub wheel_dy: i16,
+    /// Horizontal wheel delta in `WHEEL_DELTA` units.
+    ///
+    /// Positive scrolls right, matching `MOUSEEVENTF_HWHEEL` mouse-data
+    /// semantics. Defaults to `0`.
+    #[serde(default)]
+    pub wheel_dx: i16,
 }
 
 /// The format of a clipboard payload.
@@ -190,6 +209,10 @@ impl ProtocolMessage {
     /// allocation through CBOR deserialization.
     pub const MAX_DESER_SIZE: usize = 4 * 1024 * 1024;
 
+    /// Bytes reserved for the serialized message header when checking that a
+    /// payload will fit inside [`Self::MAX_DESER_SIZE`] on the receiving side.
+    pub const MESSAGE_HEADER_ALLOWANCE: usize = 1024;
+
     /// Maximum length of clipboard text data in bytes (1 MiB).
     /// Prevents unbounded allocation from malicious clipboard payloads.
     pub const MAX_CLIPBOARD_TEXT_LEN: usize = 1024 * 1024;
@@ -254,11 +277,34 @@ impl ProtocolMessage {
         buttons_mask: u8,
         is_absolute: bool,
     ) -> Result<Self, ProtocolError> {
+        Self::mouse_event_full(dx, dy, buttons_mask, is_absolute, 0, 0)
+    }
+
+    /// Builds an [`MessageType::InputMouse`] message carrying only wheel
+    /// deltas: no cursor movement and no button change.
+    ///
+    /// `wheel_dy`/`wheel_dx` are in `WHEEL_DELTA` units (120 = one notch);
+    /// positive `wheel_dy` scrolls up, positive `wheel_dx` scrolls right.
+    pub fn mouse_wheel(wheel_dx: i16, wheel_dy: i16) -> Result<Self, ProtocolError> {
+        Self::mouse_event_full(0, 0, 0, false, wheel_dx, wheel_dy)
+    }
+
+    /// Builds an [`MessageType::InputMouse`] message with every field set.
+    fn mouse_event_full(
+        dx: i32,
+        dy: i32,
+        buttons_mask: u8,
+        is_absolute: bool,
+        wheel_dx: i16,
+        wheel_dy: i16,
+    ) -> Result<Self, ProtocolError> {
         let event = MouseEvent {
             dx,
             dy,
             buttons_mask,
             is_absolute,
+            wheel_dy,
+            wheel_dx,
         };
         let mut payload = Vec::new();
         ciborium::ser::into_writer(&event, &mut payload)
@@ -306,12 +352,61 @@ impl ProtocolMessage {
         let mut payload = Vec::new();
         ciborium::ser::into_writer(&event, &mut payload)
             .map_err(|_| ProtocolError::SerializationError)?;
+        // Sender-side guard: a payload this large cannot be carried by the
+        // receiver's reassembly buffer, so refuse it here instead of shipping
+        // bytes the peer is guaranteed to discard.
+        let max_payload = Self::MAX_DESER_SIZE.saturating_sub(Self::MESSAGE_HEADER_ALLOWANCE);
+        if payload.len() > max_payload {
+            return Err(ProtocolError::OversizedPayload(payload.len(), max_payload));
+        }
         Ok(Self {
             message_type: MessageType::ClipboardData,
             message_id: 0,
             flags: 0,
             payload,
         })
+    }
+
+    /// Builds a [`MessageType::ClipboardImageChunk`] message carrying one
+    /// chunk of a chunked image transfer.
+    ///
+    /// The chunk must satisfy the transfer invariants (bounded sizes and
+    /// self-consistent metadata); the caller builds chunks via
+    /// [`clipboard_messages`](crate::image_transfer::clipboard_messages).
+    pub fn clipboard_image_chunk(
+        chunk: crate::image_transfer::ImageTransferChunk,
+    ) -> Result<Self, ProtocolError> {
+        chunk
+            .validate()
+            .map_err(|_| ProtocolError::InvalidPayloadLength)?;
+        let mut payload = Vec::new();
+        ciborium::ser::into_writer(&chunk, &mut payload)
+            .map_err(|_| ProtocolError::SerializationError)?;
+        let max_payload = Self::MAX_DESER_SIZE.saturating_sub(Self::MESSAGE_HEADER_ALLOWANCE);
+        if payload.len() > max_payload {
+            return Err(ProtocolError::OversizedPayload(payload.len(), max_payload));
+        }
+        Ok(Self {
+            message_type: MessageType::ClipboardImageChunk,
+            message_id: 0,
+            flags: 0,
+            payload,
+        })
+    }
+
+    /// Returns the decoded [`ImageTransferChunk`](crate::image_transfer::ImageTransferChunk)
+    /// if this message carries one and its metadata is self-consistent.
+    ///
+    /// Returns `None` when the message type differs, the payload cannot be
+    /// decoded, or the chunk violates the transfer limits.
+    pub fn as_image_transfer_chunk(&self) -> Option<crate::image_transfer::ImageTransferChunk> {
+        if self.message_type != MessageType::ClipboardImageChunk {
+            return None;
+        }
+        let chunk: crate::image_transfer::ImageTransferChunk =
+            ciborium::de::from_reader(&self.payload[..]).ok()?;
+        chunk.validate().ok()?;
+        Some(chunk)
     }
 
     /// Returns the decoded [`ClipboardEvent`] if this message is a clipboard
@@ -455,6 +550,7 @@ impl ProtocolMessage {
                 | MessageType::AudioData
                 | MessageType::IceCandidate
                 | MessageType::VideoData
+                | MessageType::ClipboardImageChunk
         ) && self.payload.is_empty()
         {
             return Err(ProtocolError::InvalidPayloadLength);

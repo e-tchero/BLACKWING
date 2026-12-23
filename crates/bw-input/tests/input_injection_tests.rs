@@ -38,6 +38,34 @@ fn test_inject_mouse_move_delivers_relative_deltas() {
 }
 
 #[test]
+fn test_inject_mouse_wheel_vertical_and_horizontal() {
+    let backend = Arc::new(RecordingBackend::default());
+    let injector = InputInjector::with_backend(backend.clone());
+
+    injector.inject_mouse_wheel(false, 120).unwrap();
+    injector.inject_mouse_wheel(false, -240).unwrap();
+    injector.inject_mouse_wheel(true, 60).unwrap();
+
+    assert_eq!(
+        backend.events(),
+        vec![
+            InjectedInput::MouseWheel {
+                horizontal: false,
+                delta: 120
+            },
+            InjectedInput::MouseWheel {
+                horizontal: false,
+                delta: -240
+            },
+            InjectedInput::MouseWheel {
+                horizontal: true,
+                delta: 60
+            },
+        ]
+    );
+}
+
+#[test]
 fn test_inject_mouse_click_press_and_release() {
     let backend = Arc::new(RecordingBackend::default());
     let injector = InputInjector::with_backend(backend.clone());

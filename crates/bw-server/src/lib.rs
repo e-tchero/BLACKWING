@@ -13,6 +13,7 @@ use bw_clipboard::{ClipboardImage, ClipboardManager};
 use bw_ice::IcePeer;
 use bw_input::{InputInjector, MouseButton};
 use bw_protocol::dispatcher::{DispatchError, MessageDispatcher};
+use bw_protocol::image_transfer::{AssembleOutcome, ImageAssembler};
 use bw_protocol::message::{
     AudioPayload, ClipboardEvent, ClipboardFormat, KeyboardEvent, MessageType, MouseEvent,
 };
@@ -69,6 +70,25 @@ pub fn register_input_handlers(dispatcher: &MessageDispatcher, injector: InputIn
                         .inject_mouse_move(event.dx, event.dy)
                         .map_err(|e| DispatchError::Handler(e.to_string()))?;
                 }
+            }
+            if event.wheel_dy != 0 {
+                mouse_injector
+                    .inject_mouse_wheel(false, i32::from(event.wheel_dy))
+                    .map_err(|e| DispatchError::Handler(e.to_string()))?;
+            }
+            if event.wheel_dx != 0 {
+                mouse_injector
+                    .inject_mouse_wheel(true, i32::from(event.wheel_dx))
+                    .map_err(|e| DispatchError::Handler(e.to_string()))?;
+            }
+            // A wheel-only message says nothing about buttons: its empty mask
+            // must not release a button that is being held while scrolling.
+            let wheel_only = (event.wheel_dx != 0 || event.wheel_dy != 0)
+                && event.dx == 0
+                && event.dy == 0
+                && event.buttons_mask == 0;
+            if wheel_only {
+                return Ok(());
             }
             let mut states = button_states.lock().unwrap_or_else(|e| e.into_inner());
             // Bound the map: a server keeps a small number of live sessions.
@@ -140,26 +160,63 @@ pub fn apply_clipboard_event(
     Ok(())
 }
 
-/// Registers the clipboard handler on the dispatcher.
+/// Registers the clipboard handlers on the dispatcher.
 ///
-/// The handler decodes the `ClipboardData` payload into a [`ClipboardEvent`]
+/// The `ClipboardData` handler decodes the payload into a [`ClipboardEvent`]
 /// and applies it to the shared [`ClipboardManager`]. The manager is shared
 /// behind a mutex because `arboard` requires `&mut` for every operation and
 /// the clipboard may only be opened by one thread at a time.
+///
+/// The `ClipboardImageChunk` handler reassembles chunked image transfers and
+/// applies the completed, digest-verified image through the same path.
 pub fn register_clipboard_handler(
     dispatcher: &MessageDispatcher,
     clipboard: Arc<Mutex<ClipboardManager>>,
 ) {
+    let single_clipboard = Arc::clone(&clipboard);
     dispatcher.register_handler(
         MessageType::ClipboardData,
         Arc::new(move |envelope: MessageEnvelope| {
             let event = envelope.message.as_clipboard_event().ok_or_else(|| {
                 DispatchError::Handler("undecodable clipboard event payload".into())
             })?;
-            let mut manager = clipboard
+            let mut manager = single_clipboard
                 .lock()
                 .map_err(|e| DispatchError::Handler(format!("clipboard lock poisoned: {e}")))?;
             apply_clipboard_event(&mut manager, &event)
+        }),
+    );
+
+    let assembler = Arc::new(Mutex::new(ImageAssembler::new()));
+    dispatcher.register_handler(
+        MessageType::ClipboardImageChunk,
+        Arc::new(move |envelope: MessageEnvelope| {
+            let chunk = envelope.message.as_image_transfer_chunk().ok_or_else(|| {
+                DispatchError::Handler("undecodable clipboard image chunk".into())
+            })?;
+            let mut assembler = assembler
+                .lock()
+                .map_err(|e| DispatchError::Handler(format!("image assembler poisoned: {e}")))?;
+            let now = std::time::Instant::now();
+            for id in assembler.expire(now) {
+                eprintln!("clipboard: image transfer {id} timed out and was discarded");
+            }
+            match assembler.push(chunk, now) {
+                Ok(AssembleOutcome::Accepted) | Ok(AssembleOutcome::Duplicate) => Ok(()),
+                Ok(AssembleOutcome::Progress { percent }) => {
+                    eprintln!("clipboard: receiving image ({percent}%)");
+                    Ok(())
+                }
+                Ok(AssembleOutcome::Complete(event)) => {
+                    let mut manager = clipboard.lock().map_err(|e| {
+                        DispatchError::Handler(format!("clipboard lock poisoned: {e}"))
+                    })?;
+                    apply_clipboard_event(&mut manager, &event)
+                }
+                Err(e) => Err(DispatchError::Handler(format!(
+                    "clipboard image transfer failed: {e}"
+                ))),
+            }
         }),
     );
 }
@@ -203,11 +260,16 @@ pub fn register_ice_handler(dispatcher: &MessageDispatcher, peer: Arc<IcePeer>) 
 /// Uses [`bw_clipboard::ClipboardPoller`] to detect text/image changes on a
 /// background thread, then bridges into the async [`tokio::sync::mpsc`]
 /// channel via a [`std::sync::mpsc`] relay.
+///
+/// Returns the poller handle, which the caller must keep alive for as long as
+/// the session runs: dropping it stops the polling thread. Call
+/// [`bw_clipboard::ClipboardPollHandle::shutdown`] on session teardown.
+/// Returns `None` when the polling thread could not be started.
 pub fn spawn_clipboard_poller(
     out_tx: tokio::sync::mpsc::Sender<bw_protocol::message::ProtocolMessage>,
-) {
+) -> Option<bw_clipboard::ClipboardPollHandle> {
     let poller = bw_clipboard::ClipboardPoller::default_intervals();
-    let _handle = poller.spawn(move |change| {
+    let handle = poller.spawn(move |change| {
         let event = bw_protocol::message::ClipboardEvent {
             format: if change.is_text {
                 bw_protocol::message::ClipboardFormat::Text
@@ -223,18 +285,27 @@ pub fn spawn_clipboard_poller(
                 change.image_data.unwrap_or_default()
             },
         };
-        match bw_protocol::message::ProtocolMessage::clipboard_event(event) {
-            Ok(message) => {
-                // out_tx is a tokio channel — use blocking_send from the sync thread.
-                if out_tx.blocking_send(message).is_err() {
-                    // Session closed — poller will stop when the handle is dropped.
+        // Large images are split into bounded chunk messages; text and small
+        // images still travel as a single ClipboardData message.
+        match bw_protocol::image_transfer::clipboard_messages(event) {
+            Ok(messages) => {
+                for message in messages {
+                    // out_tx is a tokio channel — use blocking_send from the sync thread.
+                    if out_tx.blocking_send(message).is_err() {
+                        // Session closed — poller will stop when the handle is dropped.
+                        break;
+                    }
                 }
             }
-            Err(e) => eprintln!("clipboard poller: serialization failed: {e}"),
+            Err(e) => eprintln!("clipboard poller: change not sent: {e}"),
         }
     });
-    if let Err(e) = _handle {
-        eprintln!("warning: failed to start clipboard poller: {e}");
+    match handle {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            eprintln!("warning: failed to start clipboard poller: {e}");
+            None
+        }
     }
 }
 

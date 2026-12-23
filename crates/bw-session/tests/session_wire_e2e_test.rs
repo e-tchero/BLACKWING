@@ -307,3 +307,115 @@ async fn test_large_message_fragmentation_roundtrip() {
         .expect("server task within timeout")
         .expect("server task finished");
 }
+
+/// Proves F-04: a message larger than the reassembly limit is rejected with a
+/// recoverable error *after* its fragments are drained, so the stream framing
+/// survives and the session keeps working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_oversized_message_is_recoverable() {
+    const OVERSIZED: usize = bw_session::wire::MAX_REASSEMBLED_SIZE + 512 * 1024;
+
+    let mut store = EnrollmentStore::new();
+    store
+        .register(DEVICE_ID.as_bytes(), PASSWORD.as_bytes())
+        .unwrap();
+    let store = Arc::new(store);
+    let server_manager = Arc::new(SessionManager::new());
+
+    let server_addr: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    let quic_server = QuicServer::bind_dev(server_addr, None).unwrap();
+    let bound_addr = quic_server.endpoint.local_addr().unwrap();
+
+    let accept_handle = tokio::spawn(async move {
+        let conn = quic_server.accept().await.expect("connection accepted");
+        let (send, recv) = conn.accept_bi().await.expect("bidi stream");
+        let adapter = QuicProtocolAdapter::new(send, recv);
+        let (session, _identifier) =
+            wire::server_establish(adapter, Arc::clone(&server_manager), &store)
+                .await
+                .expect("server establish");
+        let (mut sender, mut receiver) = session.into_split();
+
+        // 1. The oversized clipboard payload is rejected with a typed error.
+        let err = receiver
+            .recv_message()
+            .await
+            .expect_err("oversized message must be rejected");
+        assert!(
+            matches!(err, wire::WireError::OversizedMessage(_)),
+            "expected OversizedMessage, got {err}"
+        );
+
+        // 2. The next message on the same stream is intact: framing survived.
+        let next = timeout(Duration::from_secs(10), receiver.recv_message())
+            .await
+            .expect("follow-up message within timeout")
+            .expect("follow-up message decodes");
+        assert_eq!(next.message_type, MessageType::InputKeyboard);
+
+        let reply = ProtocolMessage::clipboard_event(bw_protocol::message::ClipboardEvent {
+            format: bw_protocol::message::ClipboardFormat::Text,
+            data: b"still alive".to_vec(),
+        })
+        .unwrap();
+        sender.send_message(&reply).await.expect("send reply");
+        sender.close().await;
+
+        conn.closed().await;
+    });
+
+    let quic_client = QuicClient::bind_dev(None).unwrap();
+    let conn = timeout(Duration::from_secs(10), quic_client.connect(bound_addr))
+        .await
+        .expect("connect within timeout")
+        .expect("connect succeeds");
+
+    let (send, recv) = conn.open_bi().await.expect("open bidi stream");
+    let adapter = QuicProtocolAdapter::new(send, recv);
+    let client_manager = Arc::new(SessionManager::new());
+    let mut session = wire::client_establish(
+        adapter,
+        Arc::clone(&client_manager),
+        DEVICE_ID.as_bytes(),
+        PASSWORD.as_bytes(),
+    )
+    .await
+    .expect("client establish");
+
+    // Built directly rather than through `clipboard_event`: the sender-side
+    // API refuses payloads this large, but the receiver must still survive
+    // them and keep the stream framed.
+    let oversized = ProtocolMessage {
+        message_type: MessageType::ClipboardData,
+        message_id: 0,
+        flags: 0,
+        payload: vec![b'x'; OVERSIZED],
+    };
+    session
+        .send_message(&oversized)
+        .await
+        .expect("send oversized message");
+
+    // The session must still carry traffic in both directions afterwards.
+    session
+        .send_message(&ProtocolMessage::keyboard_event(0x41, true).unwrap())
+        .await
+        .expect("send follow-up message");
+
+    let reply = timeout(Duration::from_secs(10), session.recv_message())
+        .await
+        .expect("reply within timeout")
+        .expect("session still receives after an oversized message");
+    assert_eq!(reply.message_type, MessageType::ClipboardData);
+    assert_eq!(
+        reply.as_clipboard_event().unwrap().data,
+        b"still alive".to_vec()
+    );
+
+    session.close().await;
+    conn.close(0u32.into(), b"session complete");
+    timeout(Duration::from_secs(10), accept_handle)
+        .await
+        .expect("server task within timeout")
+        .expect("server task finished");
+}

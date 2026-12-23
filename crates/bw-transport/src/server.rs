@@ -39,14 +39,10 @@ impl QuicServer {
             cert::generate_server_config_from_keypair(tls_key_pair, subject_alt_names)?;
         let quic_server_config = quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
             .map_err(|_| QuicServerError::EndpointError)?;
-        let transport_config = TransportConfig::default();
         let mut server_config = ServerConfig::with_crypto(Arc::new(quic_server_config));
-        server_config.transport_config(Arc::new(transport_config));
+        server_config.transport_config(Arc::new(session_transport_config()));
 
         let endpoint = if let Some((relay_addr, token)) = relay {
-            let mut relay_transport_config = TransportConfig::default();
-            relay_transport_config.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
-            server_config.transport_config(Arc::new(relay_transport_config));
             let std_socket = std::net::UdpSocket::bind(addr)?;
             std_socket.set_nonblocking(true)?;
             let tokio_socket = tokio::net::UdpSocket::from_std(std_socket)?;
@@ -74,14 +70,10 @@ impl QuicServer {
         let tls_config = cert::generate_server_config(subject_alt_names)?;
         let quic_server_config = quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
             .map_err(|_| QuicServerError::EndpointError)?;
-        let transport_config = TransportConfig::default();
         let mut server_config = ServerConfig::with_crypto(Arc::new(quic_server_config));
-        server_config.transport_config(Arc::new(transport_config));
+        server_config.transport_config(Arc::new(session_transport_config()));
 
         let endpoint = if let Some((relay_addr, token)) = relay {
-            let mut relay_transport_config = TransportConfig::default();
-            relay_transport_config.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
-            server_config.transport_config(Arc::new(relay_transport_config));
             let std_socket = std::net::UdpSocket::bind(addr)?;
             std_socket.set_nonblocking(true)?;
             let tokio_socket = tokio::net::UdpSocket::from_std(std_socket)?;
@@ -152,4 +144,16 @@ impl QuicServer {
             None
         }
     }
+}
+
+/// Transport settings shared by direct and relayed connections.
+///
+/// A remote session can legitimately be idle — no input, a static screen, so
+/// few or no video frames — for longer than QUIC's default 30 s idle timeout.
+/// Keep-alives make the connection count as active without user activity, so
+/// the default idle timeout remains the dead-peer detection deadline.
+pub(crate) fn session_transport_config() -> TransportConfig {
+    let mut config = TransportConfig::default();
+    config.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+    config
 }

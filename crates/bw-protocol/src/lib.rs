@@ -12,6 +12,7 @@ pub mod error;
 pub mod frame;
 pub mod handshake;
 pub mod header;
+pub mod image_transfer;
 pub mod message;
 pub mod reliability;
 pub mod routing;

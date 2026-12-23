@@ -236,6 +236,43 @@ fn test_mouse_state_isolated_per_session() {
 }
 
 #[test]
+fn test_mouse_wheel_injects_vertical_and_horizontal_rotation() {
+    let (dispatcher, backend) = test_setup();
+
+    // Client scrolls down two notches and right one notch in one event.
+    dispatcher
+        .dispatch(wrap(ProtocolMessage::mouse_wheel(120, -240).unwrap()))
+        .unwrap();
+
+    assert_eq!(
+        backend.events(),
+        vec![
+            InjectedInput::MouseWheel {
+                horizontal: false,
+                delta: -240
+            },
+            InjectedInput::MouseWheel {
+                horizontal: true,
+                delta: 120
+            },
+        ]
+    );
+}
+
+#[test]
+fn test_mouse_wheel_without_delta_injects_nothing() {
+    let (dispatcher, backend) = test_setup();
+
+    // A plain (legacy) mouse event carries no wheel delta: no wheel input must
+    // be synthesised from it.
+    dispatcher
+        .dispatch(wrap(ProtocolMessage::mouse_event(0, 0, 0).unwrap()))
+        .unwrap();
+
+    assert!(backend.events().is_empty());
+}
+
+#[test]
 fn test_undecodable_input_payload_reports_handler_error() {
     let (dispatcher, backend) = test_setup();
 
@@ -251,4 +288,28 @@ fn test_undecodable_input_payload_reports_handler_error() {
     let err = dispatcher.dispatch(envelope).unwrap_err();
     assert!(matches!(err, DispatchError::Handler(_)));
     assert!(backend.events().is_empty());
+}
+
+#[test]
+fn test_mouse_wheel_keeps_held_button_down() {
+    let (dispatcher, backend) = test_setup();
+
+    let press = ProtocolMessage::mouse_event_abs(0, 0, 1, true).unwrap();
+    dispatcher.dispatch(wrap(press)).unwrap();
+    let wheel = ProtocolMessage::mouse_wheel(0, -120).unwrap();
+    dispatcher.dispatch(wrap(wheel)).unwrap();
+
+    assert_eq!(
+        backend.events(),
+        vec![
+            InjectedInput::MouseClick {
+                button: MouseButton::Left,
+                down: true
+            },
+            InjectedInput::MouseWheel {
+                horizontal: false,
+                delta: -120
+            },
+        ]
+    );
 }
