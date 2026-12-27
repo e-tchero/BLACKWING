@@ -6,12 +6,25 @@
 
 ---
 
+## 0. Current Status (2026-12-27)
+
+This section supersedes any older statement below about HEAD, CI or open work.
+
+- `main` includes the `739845c` hardening commit and PR #3 (`95e928c`).
+- CI passed on PR #3 for both Linux and Windows. The Windows job took about 21 minutes against a 30-minute limit.
+- OS clipboard calls are now serialised. This targets an intermittent `STATUS_HEAP_CORRUPTION` seen once in the Windows `bw-server` session tests. It was not reproduced locally, so the cause is not proven; reopen if it recurs.
+- On the development laptop, `test_full_hd_image_survives_wire_and_reaches_os_clipboard` fails when another application holds the clipboard. It passes in CI.
+- Existing git tags are historical and do not describe `main`.
+- The untracked Android theming files are a separate project and are not part of this repository.
+- No feature work is in progress. Unstarted items are listed in Sections 19 and 20 and are not required for the current Windows release.
+
+---
 ## 1. Document Authority
 
 | Field | Value |
 |---|---|
-| **Last verified** | 2026-11-25 |
-| **Repository commit** | `96b03bf` (HEAD of `main` at audit time) |
+| **Last verified** | 2026-12-27 (see Section 0) |
+| **Repository commit** | `95e928c` (merge of PR #3) |
 | **Branch** | `main` |
 | **Remote** | `origin` → `https://github.com/e-tchero/BLACKWING.git` |
 | **Verification method** | Direct source inspection, `cargo test --workspace`, `cargo clippy`, `cargo bench --no-run`, `git log`, `git diff` |
