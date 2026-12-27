@@ -5,7 +5,18 @@
 //! strings; images are exchanged as tightly-packed RGBA8 pixels via
 //! [`ClipboardImage`].
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use crate::error::ClipboardError;
+
+/// Serialises every OS clipboard call in this process. Each session polls the
+/// clipboard from its own thread, and the Windows clipboard is a single shared
+/// resource.
+static OS_CLIPBOARD: Mutex<()> = Mutex::new(());
+
+fn os_clipboard() -> MutexGuard<'static, ()> {
+    OS_CLIPBOARD.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// An owned RGBA8 image, the clipboard image representation used across
 /// BLACKWING.
@@ -72,6 +83,7 @@ impl ClipboardManager {
     /// Returns [`ClipboardError::Unavailable`] when the platform or desktop
     /// environment does not provide a clipboard (e.g. a headless session).
     pub fn new() -> Result<Self, ClipboardError> {
+        let _os = os_clipboard();
         arboard::Clipboard::new()
             .map(|clipboard| Self { clipboard })
             .map_err(|e| ClipboardError::Unavailable(e.to_string()))
@@ -84,6 +96,7 @@ impl ClipboardManager {
     /// Returns [`ClipboardError::Read`] when the clipboard is empty, holds
     /// non-text content, or the platform cannot be read from.
     pub fn get_text(&mut self) -> Result<String, ClipboardError> {
+        let _os = os_clipboard();
         self.clipboard
             .get_text()
             .map_err(|e| ClipboardError::Read(e.to_string()))
@@ -95,6 +108,7 @@ impl ClipboardManager {
     ///
     /// Returns [`ClipboardError::Write`] when the text cannot be stored.
     pub fn set_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+        let _os = os_clipboard();
         retry_while_occupied(|| self.clipboard.set_text(text))
     }
 
@@ -105,6 +119,7 @@ impl ClipboardManager {
     /// Returns [`ClipboardError::Read`] when the clipboard is empty, holds
     /// non-image content, or the image format cannot be decoded.
     pub fn get_image(&mut self) -> Result<ClipboardImage, ClipboardError> {
+        let _os = os_clipboard();
         let image = self
             .clipboard
             .get_image()
@@ -127,6 +142,7 @@ impl ClipboardManager {
     /// [`ClipboardError::InvalidImage`] when the image dimensions are
     /// inconsistent with its pixel data.
     pub fn set_image(&mut self, image: &ClipboardImage) -> Result<(), ClipboardError> {
+        let _os = os_clipboard();
         retry_while_occupied(|| {
             self.clipboard.set_image(arboard::ImageData {
                 width: image.width,
