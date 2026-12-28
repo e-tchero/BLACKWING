@@ -38,10 +38,7 @@ use bw_transport::adapter::QuicProtocolAdapter;
 use pixels::{Pixels, PixelsBuilder, SurfaceTexture};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{
-    DeviceEvent, DeviceId as WinitDeviceId, ElementState, MouseButton, MouseScrollDelta,
-    WindowEvent,
-};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
@@ -140,20 +137,11 @@ struct App {
     input_tx: tokio::sync::mpsc::Sender<ProtocolMessage>,
     /// Current mouse button state: bit 0 = left, bit 1 = right, bit 2 = middle.
     buttons_mask: u8,
-    /// Sub-pixel mouse movement accumulator (horizontal).
-    mouse_acc_x: f64,
-    /// Sub-pixel mouse movement accumulator (vertical).
-    mouse_acc_y: f64,
-    /// Absolute cursor X position in window pixels (starts at center).
-    mouse_abs_x: f64,
-    /// Absolute cursor Y position in window pixels (starts at center).
-    mouse_abs_y: f64,
-    /// Current window width in physical pixels. The remote desktop is scaled
-    /// to the window, so pointer positions are normalized against this rather
-    /// than the initial size the window was created with.
-    view_width: f64,
-    /// Current window height in physical pixels.
-    view_height: f64,
+
+    /// Last pointer position reported by the window system, in window pixels.
+    cursor_pos: (f64, f64),
+    /// When the frame was last presented to the window.
+    last_present: std::time::Instant,
     /// Timestamp of last mouse movement flush to the server.
     mouse_last_flush: std::time::Instant,
     /// Unconsumed trackpad pixel scroll (horizontal), carried until it spans a
@@ -181,12 +169,8 @@ impl App {
             last_image: None,
             input_tx,
             buttons_mask: 0,
-            mouse_acc_x: 0.0,
-            mouse_acc_y: 0.0,
-            mouse_abs_x: WINDOW_WIDTH as f64 / 2.0,
-            mouse_abs_y: WINDOW_HEIGHT as f64 / 2.0,
-            view_width: WINDOW_WIDTH as f64,
-            view_height: WINDOW_HEIGHT as f64,
+            cursor_pos: (0.0, 0.0),
+            last_present: std::time::Instant::now(),
             mouse_last_flush: std::time::Instant::now(),
             wheel_pixel_acc_x: 0.0,
             wheel_pixel_acc_y: 0.0,
@@ -203,6 +187,26 @@ impl App {
 
     /// Blits the latest decoded frame into the pixel buffer and presents it.
     /// Returns `true` if a new frame was rendered.
+    /// Sends the pointer's current position, mapped through the scaled and
+    /// letterboxed picture onto the absolute 0..=65535 range.
+    fn send_pointer(&mut self) {
+        let Some(pixels) = self.pixels.as_ref() else {
+            return;
+        };
+        let (x, y) = self.cursor_pos;
+        let (px, py) = pixels
+            .window_pos_to_pixel((x as f32, y as f32))
+            .unwrap_or_else(|outside| pixels.clamp_pixel_pos(outside));
+        let norm_x = (px as f64 / f64::from(WINDOW_WIDTH - 1) * 65535.0) as i32;
+        let norm_y = (py as f64 / f64::from(WINDOW_HEIGHT - 1) * 65535.0) as i32;
+        self.mouse_last_flush = std::time::Instant::now();
+        if let Ok(message) =
+            ProtocolMessage::mouse_event_abs(norm_x, norm_y, self.buttons_mask, true)
+        {
+            self.send_input(message);
+        }
+    }
+
     fn render(&mut self) -> bool {
         // Drain the network receiver, keeping only the newest frame.
         let mut got_new_frame = false;
@@ -210,6 +214,14 @@ impl App {
             self.last_image = Some(image);
             got_new_frame = true;
         }
+
+        // Redrawing an unchanged picture costs a full-screen blit, so only do it
+        // occasionally (for expose events) when no new frame has arrived.
+        if !got_new_frame && self.last_present.elapsed() < std::time::Duration::from_millis(250) {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            return false;
+        }
+        self.last_present = std::time::Instant::now();
 
         let Some(pixels) = self.pixels.as_mut() else {
             return false;
@@ -265,16 +277,18 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
-                if size.width > 0 && size.height > 0 {
-                    self.view_width = f64::from(size.width);
-                    self.view_height = f64::from(size.height);
-                    // Keep the tracked position inside the new window before
-                    // it is normalized for the next mouse report.
-                    self.mouse_abs_x = self.mouse_abs_x.clamp(0.0, self.view_width - 1.0);
-                    self.mouse_abs_y = self.mouse_abs_y.clamp(0.0, self.view_height - 1.0);
-                }
-                if let Some(pixels) = self.pixels.as_mut() {
+                if size.width > 0
+                    && size.height > 0
+                    && let Some(pixels) = self.pixels.as_mut()
+                {
                     let _ = pixels.resize_surface(size.width, size.height);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_pos = (position.x, position.y);
+                // At most one report per 16 ms so a slow link is not flooded.
+                if self.mouse_last_flush.elapsed().as_millis() >= 16 {
+                    self.send_pointer();
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -322,9 +336,9 @@ impl ApplicationHandler for App {
                         self.buttons_mask &= !bit;
                     }
                 }
-                if let Ok(message) = ProtocolMessage::mouse_event(0, 0, self.buttons_mask) {
-                    self.send_input(message);
-                }
+                // The position goes with the button change, so a tap lands where
+                // it was made even if the last move was throttled.
+                self.send_pointer();
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 // Key repeats are redundant for a remote-control stream.
@@ -342,49 +356,6 @@ impl ApplicationHandler for App {
                 }
             }
             _ => {}
-        }
-    }
-
-    fn device_event(
-        &mut self,
-        _event_loop: &ActiveEventLoop,
-        _device_id: WinitDeviceId,
-        event: DeviceEvent,
-    ) {
-        if let DeviceEvent::MouseMotion { delta } = event {
-            // Accumulate sub-pixel f64 deltas and track absolute position.
-            // Flush when: (a) at least 4 px accumulated, or (b) 16 ms elapsed
-            // (one frame at 60 fps) — whichever comes first. Sending fewer, larger
-            // deltas reduces the number of SendInput calls and eliminates the
-            // Windows pointer ballistics jitter.
-            self.mouse_acc_x += delta.0;
-            self.mouse_acc_y += delta.1;
-            self.mouse_abs_x += delta.0;
-            self.mouse_abs_y += delta.1;
-            // Clamp to the window as it is now, not the size it started at.
-            self.mouse_abs_x = self.mouse_abs_x.clamp(0.0, self.view_width - 1.0);
-            self.mouse_abs_y = self.mouse_abs_y.clamp(0.0, self.view_height - 1.0);
-            let now = std::time::Instant::now();
-            let elapsed = now.duration_since(self.mouse_last_flush);
-            let threshold_reached = self.mouse_acc_x.abs() >= 4.0 || self.mouse_acc_y.abs() >= 4.0;
-            if threshold_reached || elapsed.as_millis() >= 16 {
-                let acc_dx = self.mouse_acc_x as i32;
-                let acc_dy = self.mouse_acc_y as i32;
-                self.mouse_acc_x -= acc_dx as f64;
-                self.mouse_acc_y -= acc_dy as f64;
-                self.mouse_last_flush = now;
-                if acc_dx != 0 || acc_dy != 0 {
-                    // Send absolute normalized coordinates (0–65535) to bypass
-                    // Windows pointer ballistics entirely.
-                    let norm_x = (self.mouse_abs_x / self.view_width * 65535.0) as i32;
-                    let norm_y = (self.mouse_abs_y / self.view_height * 65535.0) as i32;
-                    if let Ok(message) =
-                        ProtocolMessage::mouse_event_abs(norm_x, norm_y, self.buttons_mask, true)
-                    {
-                        self.send_input(message);
-                    }
-                }
-            }
         }
     }
 }
